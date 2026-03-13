@@ -20,7 +20,7 @@ import { toPng } from 'html-to-image';
 import { searchTickers, fetchPrices, fetchQuote, fetchIntradayPrices, fetchExchangeRates } from './api';
 import { simulate, computeStats } from './simulation';
 import { supabase } from './supabase';
-import { ensureProfile, loadPortfolioData, upsertAsset, deleteAsset, insertTransaction, updateTransaction, moveTransaction, deleteTransaction, bulkInsertTransactions, updateProfile, createPortfolio, renamePortfolio, deletePortfolio as deletePortfolioDb, createApiKey, listApiKeys, deleteApiKey } from './db';
+import { ensureProfile, loadPortfolioData, upsertAsset, deleteAsset, insertTransaction, updateTransaction, moveTransaction, deleteTransaction, bulkInsertTransactions, updateProfile, createPortfolio, renamePortfolio, deletePortfolio as deletePortfolioDb, createApiKey, listApiKeys, deleteApiKey, listRecurringMovements, createRecurringMovement, toggleRecurringMovement, deleteRecurringMovement } from './db';
 import { Analytics } from '@vercel/analytics/react';
 
 const COLORS = [
@@ -504,6 +504,10 @@ const App = () => {
   const [newKeyName, setNewKeyName] = useState('');
   const [revealedKey, setRevealedKey] = useState(null); // shown once after generation
   const [keyCopied, setKeyCopied] = useState(false);
+
+  // --- Recurring Movements ---
+  const [recurringMovements, setRecurringMovements] = useState([]);
+  const [recurringForm, setRecurringForm] = useState({ type: 'deposit', amount: '', label: '', schedule: 'last_day_of_month', day: '15' });
 
   const chartRef = useRef(null);
   const statsRef = useRef(null);
@@ -2591,6 +2595,27 @@ Record your wealth. Stocks use real market data from Yahoo Finance.
                     )}
                   </div>
                   )}
+                  {user && (
+                  <div className="space-y-2 pt-2 border-t border-slate-100 dark:border-slate-700">
+                    <button
+                      onClick={async () => {
+                        if (portfolioId) {
+                          try { setRecurringMovements(await listRecurringMovements(supabase, portfolioId)); } catch (e) { console.error(e); }
+                        }
+                        setRecurringForm({ type: 'deposit', amount: '', label: '', schedule: 'last_day_of_month', day: '15' });
+                        setModalMode('recurring');
+                        setAboutOpen(false);
+                      }}
+                      className="w-full flex items-center gap-3 px-3 py-2.5 rounded-xl bg-slate-50 dark:bg-slate-700 hover:bg-slate-100 dark:hover:bg-slate-600 transition-colors"
+                    >
+                      <RefreshCw className="w-4 h-4 text-slate-600 dark:text-slate-300" />
+                      <div>
+                        <p className="text-xs font-bold text-slate-700 dark:text-slate-200 text-left">Recurring</p>
+                        <p className="text-[10px] text-slate-400 text-left">Scheduled deposits & withdrawals</p>
+                      </div>
+                    </button>
+                  </div>
+                  )}
                   <div className="space-y-2 pt-2 border-t border-slate-100 dark:border-slate-700">
                     <button
                       onClick={() => { setImportText(''); setModalMode('import'); setAboutOpen(false); }}
@@ -4608,6 +4633,174 @@ labelFormatter={(l) => new Date(l).toLocaleDateString('en-US', { year: 'numeric'
                 <AlertCircle className="w-4 h-4" /> Failed to capture. Try again.
               </div>
             )}
+          </div>
+        </div>
+      )}
+
+      {/* ── Recurring Movements Modal ────────────────────────────────────────── */}
+      {modalMode === 'recurring' && (
+        <div className="fixed inset-0 z-50 flex items-start justify-center pt-[10vh] bg-black/40 backdrop-blur-sm" onClick={closeModal}>
+          <div className="bg-white dark:bg-slate-800 rounded-[2rem] shadow-2xl w-full max-w-md mx-4 p-6 space-y-4 max-h-[80vh] flex flex-col" onClick={(e) => e.stopPropagation()}>
+            <div className="flex items-center justify-between">
+              <h3 className="text-xs font-bold uppercase tracking-widest text-violet-600 flex items-center gap-2">
+                <RefreshCw className="w-4 h-4" /> Recurring Movements
+              </h3>
+              <button onClick={closeModal} className="text-slate-400 hover:text-slate-600 dark:hover:text-slate-300 p-1">
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            {/* Existing recurring movements */}
+            {recurringMovements.length > 0 && (
+              <div className="space-y-1.5 max-h-48 overflow-y-auto pr-1 custom-scrollbar">
+                {recurringMovements.map((rm) => (
+                  <div key={rm.id} className={`flex items-center gap-2 px-3 py-2.5 rounded-xl text-xs font-bold group ${
+                    rm.active
+                      ? rm.type === 'deposit' ? 'bg-indigo-50 dark:bg-indigo-950 text-indigo-700 dark:text-indigo-400' : 'bg-amber-50 dark:bg-amber-950 text-amber-700 dark:text-amber-400'
+                      : 'bg-slate-100 dark:bg-slate-700 text-slate-400'
+                  }`}>
+                    <span className="uppercase text-[10px] font-black w-14">{rm.type}</span>
+                    <div className="flex-1 min-w-0">
+                      <p className="truncate">{rm.label || 'Untitled'}</p>
+                      <p className="text-[10px] text-slate-400 font-medium">
+                        {getCurrencySymbol(rm.currency)}{Number(rm.amount).toLocaleString()} · {rm.schedule === 'last_day_of_month' ? 'Last day' : rm.schedule === 'first_day_of_month' ? '1st of month' : `Day ${rm.schedule.slice(4)}`}
+                      </p>
+                    </div>
+                    <span className="text-[9px] text-slate-400">Next: {rm.next_run_date}</span>
+                    <button
+                      onClick={() => {
+                        const next = !rm.active;
+                        toggleRecurringMovement(supabase, rm.id, next);
+                        setRecurringMovements((prev) => prev.map((r) => r.id === rm.id ? { ...r, active: next } : r));
+                      }}
+                      className={`p-1 rounded-lg transition-colors ${rm.active ? 'text-violet-500 hover:text-violet-700' : 'text-slate-300 hover:text-slate-500'}`}
+                      title={rm.active ? 'Pause' : 'Resume'}
+                    >
+                      {rm.active ? <Eye className="w-3.5 h-3.5" /> : <EyeOff className="w-3.5 h-3.5" />}
+                    </button>
+                    <button
+                      onClick={() => {
+                        deleteRecurringMovement(supabase, rm.id);
+                        setRecurringMovements((prev) => prev.filter((r) => r.id !== rm.id));
+                      }}
+                      className="p-1 rounded-lg text-slate-300 dark:text-slate-600 hover:text-rose-500 hover:bg-rose-50 dark:hover:bg-rose-900/20 opacity-0 group-hover:opacity-100 transition-all"
+                      title="Delete"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+                ))}
+              </div>
+            )}
+
+            {/* Add new form */}
+            <div className="space-y-3 pt-2 border-t border-slate-100 dark:border-slate-700">
+              <p className="text-[10px] font-bold text-slate-400 uppercase tracking-widest">Add new</p>
+              <div className="flex bg-slate-100 dark:bg-slate-700 rounded-xl p-0.5">
+                {['deposit', 'withdraw'].map((t) => (
+                  <button key={t} onClick={() => setRecurringForm((f) => ({ ...f, type: t }))}
+                    className={`flex-1 text-[10px] font-bold uppercase tracking-widest px-3 py-1.5 rounded-xl transition-all ${
+                      recurringForm.type === t
+                        ? t === 'deposit' ? 'bg-indigo-600 text-white' : 'bg-amber-600 text-white'
+                        : 'text-slate-400 hover:text-slate-600 dark:hover:text-slate-200'
+                    }`}>
+                    {t}
+                  </button>
+                ))}
+              </div>
+              <div className="grid grid-cols-2 gap-2">
+                <div>
+                  <label className="text-[10px] font-bold text-slate-400 uppercase tracking-widest mb-1 block">Amount</label>
+                  <div className="relative">
+                    <span className="absolute left-3 top-1/2 -translate-y-1/2 text-slate-400 text-sm font-bold">{getCurrencySymbol(displayCurrency)}</span>
+                    <input type="number" value={recurringForm.amount} onChange={(e) => setRecurringForm((f) => ({ ...f, amount: e.target.value }))}
+                      placeholder="0"
+                      className="w-full bg-slate-100 dark:bg-slate-700 border-none rounded-xl py-2.5 pl-8 pr-3 text-sm font-black focus:ring-2 focus:ring-violet-500 outline-none" />
+                  </div>
+                </div>
+                <div>
+                  <label className="text-[10px] font-bold text-slate-400 uppercase tracking-widest mb-1 block">Label</label>
+                  <input type="text" value={recurringForm.label} onChange={(e) => setRecurringForm((f) => ({ ...f, label: e.target.value }))}
+                    placeholder="e.g. Salary"
+                    className="w-full bg-slate-100 dark:bg-slate-700 border-none rounded-xl py-2.5 px-3 text-sm font-bold focus:ring-2 focus:ring-violet-500 outline-none" />
+                </div>
+              </div>
+              <div>
+                <label className="text-[10px] font-bold text-slate-400 uppercase tracking-widest mb-1 block">Schedule</label>
+                <div className="flex flex-wrap gap-1.5">
+                  {[
+                    { value: 'last_day_of_month', label: 'Last day of month' },
+                    { value: 'first_day_of_month', label: '1st of month' },
+                    { value: 'day_N', label: 'Specific day' },
+                  ].map((opt) => (
+                    <button key={opt.value} onClick={() => setRecurringForm((f) => ({ ...f, schedule: opt.value }))}
+                      className={`px-3 py-1.5 rounded-xl text-xs font-bold transition-all ${
+                        recurringForm.schedule === opt.value
+                          ? 'bg-violet-600 text-white'
+                          : 'bg-slate-100 dark:bg-slate-700 text-slate-500 dark:text-slate-400 hover:bg-slate-200 dark:hover:bg-slate-600'
+                      }`}>
+                      {opt.label}
+                    </button>
+                  ))}
+                </div>
+                {recurringForm.schedule === 'day_N' && (
+                  <div className="mt-2">
+                    <label className="text-[10px] font-bold text-slate-400 uppercase tracking-widest mb-1 block">Day of month</label>
+                    <input type="number" min="1" max="31" value={recurringForm.day} onChange={(e) => setRecurringForm((f) => ({ ...f, day: e.target.value }))}
+                      className="w-20 bg-slate-100 dark:bg-slate-700 border-none rounded-xl py-2 px-3 text-sm font-black focus:ring-2 focus:ring-violet-500 outline-none" />
+                  </div>
+                )}
+              </div>
+            </div>
+
+            <div className="flex gap-3 pt-2">
+              <button onClick={closeModal} className="flex-1 py-3 rounded-2xl font-bold text-slate-500 bg-slate-100 dark:bg-slate-700 hover:bg-slate-200 dark:hover:bg-slate-600 transition-all">Close</button>
+              <button
+                disabled={!recurringForm.amount || Number(recurringForm.amount) <= 0}
+                onClick={async () => {
+                  const amount = Number(recurringForm.amount);
+                  if (!amount || amount <= 0 || !portfolioId) return;
+                  const schedule = recurringForm.schedule === 'day_N' ? `day_${recurringForm.day}` : recurringForm.schedule;
+                  // Compute first next_run_date
+                  const today = new Date();
+                  let nextRunDate;
+                  if (schedule === 'last_day_of_month') {
+                    const next = new Date(today.getFullYear(), today.getMonth() + 1, 0);
+                    if (next <= today) {
+                      nextRunDate = new Date(today.getFullYear(), today.getMonth() + 2, 0);
+                    } else {
+                      nextRunDate = next;
+                    }
+                  } else if (schedule === 'first_day_of_month') {
+                    const next = new Date(today.getFullYear(), today.getMonth() + 1, 1);
+                    nextRunDate = next;
+                  } else {
+                    const day = parseInt(schedule.slice(4), 10);
+                    const thisMonth = new Date(today.getFullYear(), today.getMonth(), Math.min(day, new Date(today.getFullYear(), today.getMonth() + 1, 0).getDate()));
+                    if (thisMonth > today) {
+                      nextRunDate = thisMonth;
+                    } else {
+                      nextRunDate = new Date(today.getFullYear(), today.getMonth() + 1, Math.min(day, new Date(today.getFullYear(), today.getMonth() + 2, 0).getDate()));
+                    }
+                  }
+                  const nrd = nextRunDate.toISOString().split('T')[0];
+                  try {
+                    const created = await createRecurringMovement(supabase, portfolioId, {
+                      type: recurringForm.type,
+                      amount,
+                      currency: displayCurrency,
+                      label: recurringForm.label,
+                      schedule,
+                      nextRunDate: nrd,
+                    });
+                    setRecurringMovements((prev) => [...prev, created]);
+                    setRecurringForm({ type: 'deposit', amount: '', label: '', schedule: 'last_day_of_month', day: '15' });
+                  } catch (err) { console.error('Failed to create recurring movement:', err); }
+                }}
+                className="flex-1 py-3 rounded-2xl font-bold text-white bg-violet-600 hover:bg-violet-700 disabled:opacity-40 shadow-lg transition-all active:scale-95">
+                Add
+              </button>
+            </div>
           </div>
         </div>
       )}

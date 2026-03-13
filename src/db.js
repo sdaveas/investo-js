@@ -214,6 +214,53 @@ export function deleteApiKey(supabase, keyId) {
     .then(({ error }) => { if (error) console.error('deleteApiKey error:', error); });
 }
 
+// ─── Recurring Movements ─────────────────────────────────────────────────────
+
+export async function listRecurringMovements(supabase, portfolioId) {
+  const { data, error } = await supabase
+    .from('recurring_movements')
+    .select('*')
+    .eq('portfolio_id', portfolioId)
+    .order('created_at');
+  if (error) throw error;
+  return data || [];
+}
+
+export async function createRecurringMovement(supabase, portfolioId, { type, amount, currency, label, schedule, nextRunDate }) {
+  const { data, error } = await supabase
+    .from('recurring_movements')
+    .insert({
+      portfolio_id: portfolioId,
+      ticker: '_CASH',
+      type,
+      amount,
+      currency,
+      label: label || null,
+      schedule,
+      next_run_date: nextRunDate,
+    })
+    .select()
+    .single();
+  if (error) throw error;
+  return data;
+}
+
+export function toggleRecurringMovement(supabase, id, active) {
+  supabase
+    .from('recurring_movements')
+    .update({ active })
+    .eq('id', id)
+    .then(({ error }) => { if (error) console.error('toggleRecurringMovement error:', error); });
+}
+
+export function deleteRecurringMovement(supabase, id) {
+  supabase
+    .from('recurring_movements')
+    .delete()
+    .eq('id', id)
+    .then(({ error }) => { if (error) console.error('deleteRecurringMovement error:', error); });
+}
+
 // ─── Profile ─────────────────────────────────────────────────────────────────
 
 export function updateProfile(supabase, userId, fields) {
