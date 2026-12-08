@@ -2782,7 +2782,7 @@ Record your wealth. Stocks use real market data from Yahoo Finance.
               {historyOpen && <div className="space-y-4 flex-1 min-h-0 overflow-y-auto pr-1 custom-scrollbar">
                 {selectedTickers.map((ticker) => {
                   const asset = selectedAssets[ticker];
-                  const txs = txByTicker[ticker] || [];
+                  const txs = [...(txByTicker[ticker] || [])].reverse(); // newest first in sidebar
                   if (!asset || txs.length === 0) return null;
                   return (
                     <div key={ticker} className={`space-y-1.5 transition-opacity ${hiddenAssets.has(ticker) ? 'opacity-50' : ''}`}>
@@ -2838,7 +2838,7 @@ Record your wealth. Stocks use real market data from Yahoo Finance.
                 })}
               {/* Bank Account transactions */}
               {hasCashTx && (() => {
-                const cashTxs = txByTicker[CASH_TICKER] || [];
+                const cashTxs = [...(txByTicker[CASH_TICKER] || [])].reverse(); // newest first
                 const cashBalance = cashTxs.reduce((s, tx) => s + (tx.type === 'deposit' ? tx.amount : -tx.amount), 0);
                 return (
                   <div className={`space-y-1.5 transition-opacity ${hiddenAssets.has(CASH_TICKER) ? 'opacity-50' : ''}`}>
