@@ -36,6 +36,108 @@ GET /api/v1/portfolios
 
 ---
 
+### Create Portfolio
+
+```
+POST /api/v1/portfolios
+```
+
+**Request Body** (JSON)
+
+| Field | Type | Required | Description |
+|-------|------|----------|-------------|
+| `name` | string | **yes** | Name of the new portfolio. Max 100 characters, trimmed. Must be unique per user (names are how `POST /transactions` resolves a portfolio). |
+
+**Response** `201 Created`
+
+```json
+{
+  "id": "uuid",
+  "name": "New Portfolio",
+  "created_at": "2025-01-01T00:00:00.000Z"
+}
+```
+
+Errors: `400` invalid name, `409` a portfolio with that name already exists.
+
+```bash
+curl -s --location-trusted -X POST https://whatihave.xyz/api/v1/portfolios \
+  -H "Authorization: Bearer $WHATIHAVE_API_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{"name":"New Portfolio"}'
+```
+
+---
+
+### Update Portfolio
+
+```
+PUT /api/v1/portfolios/:id
+```
+
+**URL Parameters**
+
+| Name | Type | Description |
+|------|------|-------------|
+| `id` | uuid | Portfolio ID. |
+
+**Request Body** (JSON)
+
+| Field | Type | Required | Description |
+|-------|------|----------|-------------|
+| `name` | string | **yes** | New name for the portfolio. Same rules as create. |
+
+**Response** `200 OK`
+
+```json
+{
+  "id": "uuid",
+  "name": "Updated Portfolio",
+  "created_at": "2025-01-01T00:00:00.000Z"
+}
+```
+
+Errors: `400` invalid name, `404` not found, `409` name already in use.
+
+---
+
+### Delete Portfolio
+
+```
+DELETE /api/v1/portfolios/:id?confirm=true
+```
+
+**⚠️ Cascades.** `transactions.portfolio_id` is `on delete cascade`, so deleting a
+portfolio **permanently deletes every transaction in it**. There is no undo.
+
+**URL Parameters**
+
+| Name | Type | Description |
+|------|------|-------------|
+| `id` | uuid | Portfolio ID. |
+| `confirm` | `true` | Required. Without it the request is refused. |
+
+**Response** `204 No Content`
+
+Without `confirm=true` the request returns `409` **and deletes nothing**, reporting
+what would be lost:
+
+```json
+{
+  "error": "Deletion requires confirmation",
+  "portfolio": "openclaw",
+  "transactions": 21,
+  "hint": "Repeat the request with ?confirm=true to delete it and all its transactions"
+}
+```
+
+```bash
+curl -s --location-trusted -X DELETE "https://whatihave.xyz/api/v1/portfolios/$ID?confirm=true" \
+  -H "Authorization: Bearer $WHATIHAVE_API_KEY"
+```
+
+---
+
 ## Transactions
 
 ### List Transactions
