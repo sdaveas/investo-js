@@ -30,13 +30,29 @@ export async function authenticate(req) {
     .from('api_keys')
     .select('user_id')
     .eq('key_hash', hash)
-    .single();
+    .maybeSingle();
 
-  if (error || !data) {
+  if (error) {
+    return { userId: null, error: 'API key lookup unavailable', status: 500 };
+  }
+  if (!data) {
     return { userId: null, error: 'Invalid API key', status: 401 };
   }
 
-  // Fire-and-forget: update last_used_at
+  const { data: vaultKey, error: vaultError } = await supabase
+    .from('vault_keys')
+    .select('user_id')
+    .eq('user_id', data.user_id)
+    .maybeSingle();
+
+  if (vaultError) {
+    return { userId: null, error: 'Vault privacy check unavailable', status: 500 };
+  }
+  if (vaultKey) {
+    return { userId: null, error: 'API keys are unavailable for end-to-end encrypted accounts', status: 403 };
+  }
+
+  // Fire-and-forget: update last_used_at (successful auth only)
   supabase
     .from('api_keys')
     .update({ last_used_at: new Date().toISOString() })

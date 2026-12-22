@@ -13,8 +13,8 @@
       "destination": "https://query1.finance.yahoo.com/:path*"
     },
     {
-      "source": "/s/:filename",
-      "destination": "https://ixgezwdscbkiiqzsrcyu.supabase.co/storage/v1/object/public/screenshots/:filename"
+      "source": "/s/:path*",
+      "destination": "https://ixgezwdscbkiiqzsrcyu.supabase.co/storage/v1/object/public/screenshots/:path*"
     }
   ]
 }

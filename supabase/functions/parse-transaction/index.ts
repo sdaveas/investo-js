@@ -1,5 +1,6 @@
 // AI-powered transaction parser for Investo
 import "@supabase/functions-js/edge-runtime.d.ts"
+import { corsHeaders as getCorsHeaders, isAllowedOrigin, isServiceRole, requireUser } from "../_shared/auth.ts"
 
 const OPENAI_API_KEY = Deno.env.get('OPENAI_API_KEY')
 
@@ -19,15 +20,19 @@ interface ParsedTransaction {
   confidence: number
 }
 
-const corsHeaders = {
-  'Access-Control-Allow-Origin': '*',
-  'Access-Control-Allow-Headers': 'authorization, x-client-info, apikey, content-type',
-}
 
 Deno.serve(async (req) => {
+  const corsHeaders = getCorsHeaders(req)
   // Handle CORS preflight
   if (req.method === 'OPTIONS') {
     return new Response('ok', { headers: corsHeaders })
+  }
+  if (!isAllowedOrigin(req)) {
+    return new Response(JSON.stringify({ error: 'Forbidden origin' }), { status: 403, headers: { ...corsHeaders, 'Content-Type': 'application/json' } })
+  }
+  const user = await requireUser(req)
+  if (!user && !isServiceRole(req)) {
+    return new Response(JSON.stringify({ error: 'Unauthorized' }), { status: 401, headers: { ...corsHeaders, 'Content-Type': 'application/json' } })
   }
 
   try {
@@ -50,7 +55,7 @@ Deno.serve(async (req) => {
     // Build portfolio context
     const portfolioContext = portfolio
       ? `\n\nUser's current portfolio:\n${Object.entries(portfolio)
-          .map(([ticker, info]) => `- ${ticker} (${info.name})${info.currentValue ? `: $${info.currentValue.toFixed(0)}` : ''}`)
+          .map(([ticker, info]) => `- ${ticker} (${info.name})${typeof info.currentValue === 'number' && Number.isFinite(info.currentValue) ? `: $${info.currentValue.toFixed(0)}` : ''}`)
           .join('\n')}`
       : ''
 
