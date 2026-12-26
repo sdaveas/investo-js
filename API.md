@@ -12,9 +12,13 @@ Authorization: Bearer inv_<your_api_key>
 
 > **Note:** The base URL may redirect. Use `--location-trusted` with curl (or equivalent) to preserve the auth header across redirects.
 
-### End-to-end encrypted accounts
+### Account types
 
-API keys are unavailable for end-to-end encrypted (E2E) accounts. Migrating an account deletes its existing `api_keys` rows, so an old key gets `401` `{ "error": "Invalid API key" }`. If a key row still exists for a user who has a `vault_keys` row, authentication fails with `403`:
+API keys work with **regular accounts**, which sync plaintext portfolio rows to Supabase and can create keys in the app's Security panel. They are unavailable for **secret (end-to-end encrypted)** accounts, which store only an encrypted vault.
+
+### End-to-end encrypted (secret) accounts
+
+Migrating an account to secret mode deletes its existing `api_keys` rows, so an old key gets `401` `{ "error": "Invalid API key" }`. If a key row still exists for a user who has a `vault_keys` row, authentication fails with `403`:
 
 ```json
 {

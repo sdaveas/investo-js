@@ -1073,6 +1073,16 @@ export function readUiPrefs(userId) {
   return sanitizeUiPrefs(parsed);
 }
 
+export function hasStoredUiPrefs(userId) {
+  const storage = getLocalStorage();
+  if (!storage) return false;
+  try {
+    return storage.getItem(`${UI_PREFS_PREFIX}${userId}`) !== null;
+  } catch {
+    return false;
+  }
+}
+
 export function writeUiPrefs(userId, prefs) {
   const sanitized = sanitizeUiPrefs(prefs);
   const storage = getLocalStorage();
@@ -1735,7 +1745,9 @@ export async function checkBootState(supabase, userId, profileRow) {
     vaultsRowExists: vaultsRes.data !== null && vaultsRes.data !== undefined,
     hasLegacyPortfolios: typeof portfoliosRes.count === 'number' && portfoliosRes.count > 0,
     legacyApiKeyCount: typeof apiKeysRes.count === 'number' ? apiKeysRes.count : 0,
-    viewStatesNonEmpty: viewStatesNonEmpty(rawViewStates)
+    viewStatesNonEmpty: viewStatesNonEmpty(rawViewStates),
+    viewStates: isPlainObject(rawViewStates) ? rawViewStates : {},
+    regularModeMarked: isPlainObject(rawViewStates) && rawViewStates._accountMode === 'regular'
   };
 }
 

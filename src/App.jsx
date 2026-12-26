@@ -15,6 +15,7 @@ import {
   LogIn, LogOut, Cloud, Github, Heart, Moon, Sun, FileText, Menu, Coffee, RefreshCw,
   ChevronLeft, ChevronRight, Share2, Camera, Check, Link, ExternalLink, Maximize2, Minimize2,
   Landmark, Eye, EyeOff, FolderOpen, ChevronDown,
+  Copy, Clock,
 } from 'lucide-react';
 import { toPng } from 'html-to-image';
 import { searchTickers, fetchPrices, fetchQuote, fetchIntradayPrices, fetchExchangeRates } from './api';
@@ -33,8 +34,12 @@ import {
   updateVaultKeys, updateProfile as updateProfileDb, deleteOwnVaultRows, cleanupAfterMigration,
   cleanupStaleProfile, saveVault, insertVaultSnapshot, normalizeProfilePrefs, mapLegacyToVault,
   guestLocalToVaultPortfolio, dedupePortfolioNames, normalizeImportedAsset, readLegacyMirrors,
-  diffMirrorAgainstLegacy,
+  diffMirrorAgainstLegacy, hasStoredUiPrefs,
 } from './vaultDb';
+import {
+  ensureDefaultRegularPortfolio, setRegularModeMarker, syncRegularVault,
+  createApiKey, listApiKeys, deleteApiKey,
+} from './plainDb';
 import { Analytics } from '@vercel/analytics/react';
 
 // AI edge functions are called through our own /api/ai proxy (works for guests too)
@@ -648,6 +653,15 @@ const App = () => {
   const [bootError, setBootError] = useState(null); // { type, message }
   const [blockingOverlay, setBlockingOverlay] = useState(null); // { type, ... }
   const [setupState, setSetupState] = useState(null);
+  const [accountMode, setAccountMode] = useState(null);
+  const [accountChoiceBusy, setAccountChoiceBusy] = useState(false);
+  const [accountChoiceError, setAccountChoiceError] = useState(null);
+  const [apiKeys, setApiKeys] = useState([]);
+  const [newKeyName, setNewKeyName] = useState('');
+  const [revealedKey, setRevealedKey] = useState(null);
+  const [keyCopied, setKeyCopied] = useState(false);
+  const [apiKeysBusy, setApiKeysBusy] = useState(false);
+  const [apiKeysError, setApiKeysError] = useState(null);
   const [securityOpen, setSecurityOpen] = useState(false);
   const [credModal, setCredModal] = useState(null);
   const [incompleteRestore, setIncompleteRestore] = useState(null);
@@ -696,6 +710,7 @@ const App = () => {
   // --- E2E engine refs ---
   const vaultRef = useRef(null);
   const sessionRef = useRef({ dekKey: null, keys: null });
+  const accountModeRef = useRef(null);
   const epochRef = useRef(0);
   const userIdRef = useRef(null);
   const profilePrefsRef = useRef({ dark_mode: false, display_currency: 'EUR' });
@@ -797,6 +812,7 @@ const App = () => {
     clearTimeout(retryTimerRef.current); retryTimerRef.current = null;
     clearTimeout(undoTimerRef.current); undoTimerRef.current = null;
     sessionRef.current = { dekKey: null, keys: null };
+    accountModeRef.current = null;
     vaultRef.current = null;
     baseVersionRef.current = 0;
     baseRef.current = null;
@@ -848,6 +864,15 @@ const App = () => {
     setForceStep('passphrase'); setForceError(null); setForceBusy(false);
     setSecurityOpen(false);
     setSettingsMsg(null);
+    setAccountMode(null);
+    setAccountChoiceBusy(false);
+    setAccountChoiceError(null);
+    setApiKeys([]);
+    setNewKeyName('');
+    setRevealedKey(null);
+    setKeyCopied(false);
+    setApiKeysBusy(false);
+    setApiKeysError(null);
     setSetupState(null);
     setCacheDamagedNotice(false);
     setCacheStatusAndRef('absent', null);
@@ -1292,9 +1317,11 @@ const App = () => {
     clearTimeout(retryTimerRef.current); retryTimerRef.current = null;
   }, []);
 
-  const isValidSession = useCallback(() => (
-    !!supabase && !!userIdRef.current && !!sessionRef.current.dekKey && !!sessionRef.current.keys && !!vaultRef.current
-  ), []);
+  const isValidSession = useCallback(() => {
+    if (!supabase || !userIdRef.current || !vaultRef.current) return false;
+    if (accountModeRef.current === 'regular') return true;
+    return !!sessionRef.current.dekKey && !!sessionRef.current.keys;
+  }, []);
 
   const canAutoSave = useCallback(() => {
     const ov = overlayRef.current;
@@ -1436,13 +1463,60 @@ const App = () => {
   }, [reconcileAfterFailedSave, scheduleRetry, setOfflineFlag, setOverlayState, writeCleanCacheDoc]);
 
   const runSaveAttempt = useCallback(async () => {
-    if (syncingRef.current || inFlightRef.current) return;
+    if (inFlightRef.current) return;
+    if (syncingRef.current) {
+      if (accountModeRef.current === 'regular' && inFlightPromiseRef.current) return inFlightPromiseRef.current;
+      return;
+    }
     if (!isValidSession()) return;
     if (!canAutoSave()) return;
     if (overlayRef.current && overlayRef.current.type === 'over-limit' && !dirtyRef.current) return;
     const epoch = epochRef.current;
     const uid = userIdRef.current;
     if (!dirtyRef.current && !pendingSnapshotRef.current && !unsentRef.current) return;
+    if (accountModeRef.current === 'regular') {
+      if (lastAttemptRef.current && Date.now() < lastAttemptRef.current + backoffMsRef.current) return;
+      syncingRef.current = true;
+      const seq = editSeqRef.current;
+      const task = (async () => {
+        try {
+          const res = await syncRegularVault(supabase, uid, vaultRef.current);
+          if (epoch !== epochRef.current) return;
+          if (res.ok) {
+            backoffMsRef.current = 5000;
+            lastAttemptRef.current = 0;
+            setOfflineFlag(false);
+            if (editSeqRef.current === seq) {
+              dirtyRef.current = false;
+              unsentRef.current = false;
+            }
+            if (dirtyRef.current || editSeqRef.current !== seq) scheduleSaveRef.current?.(0);
+          } else if (res.offline) {
+            setOfflineFlag(true);
+            lastAttemptRef.current = Date.now();
+            scheduleRetry();
+          } else {
+            setOverlayState({ type: 'terminal', error: res.error || 'Could not save changes' });
+          }
+        } catch (e) {
+          if (epoch === epochRef.current) {
+            if (e?.offline) {
+              setOfflineFlag(true);
+              lastAttemptRef.current = Date.now();
+              scheduleRetry();
+            } else {
+              setOverlayState({ type: 'terminal', error: e?.message || 'Could not save changes' });
+            }
+          }
+        } finally {
+          syncingRef.current = false;
+          if (inFlightPromiseRef.current === task) inFlightPromiseRef.current = null;
+        }
+      })();
+      inFlightPromiseRef.current = task;
+      await task;
+      return;
+    }
     const pendingIntent = overLimitResumeRef.current || overLimitIntentRef.current;
     if (pendingIntent) {
       if (!dirtyRef.current && !pendingSnapshotRef.current) return;
@@ -1513,7 +1587,7 @@ const App = () => {
     } finally {
       syncingRef.current = false;
     }
-  }, [canAutoSave, handleSaveOutcome, isValidSession, mintSnapshot, setOverlayState, writePendingCacheDoc, writeCacheDoc, currentCacheDoc]);
+  }, [canAutoSave, handleSaveOutcome, isValidSession, mintSnapshot, scheduleRetry, setOfflineFlag, setOverlayState, writePendingCacheDoc, writeCacheDoc, currentCacheDoc]);
   runSaveAttemptRef.current = runSaveAttempt;
 
   const scheduleSave = useCallback((delay = SAVE_DEBOUNCE_MS) => {
@@ -1686,6 +1760,7 @@ const App = () => {
 
   // Flush local pending snapshot (Lock / visibility hidden / pagehide). Never sets lastSent.
   const mintTeardownSnapshot = useCallback(async () => {
+    if (accountModeRef.current === 'regular') return { ok: true, skipped: true };
     if (!isValidSession() && !(sessionRef.current.dekKey && sessionRef.current.keys && vaultRef.current)) return { ok: false };
     const uid = userIdRef.current || userRef.current?.id;
     const dek = sessionRef.current.dekKey;
@@ -1757,6 +1832,8 @@ const App = () => {
     const {
       uid, vault, keysRow, baseVersion, base, cacheClean, profileDirty = false, serverPrefs = null, cache = null, seedUiPrefs = null,
     } = args;
+    accountModeRef.current = 'secret';
+    setAccountMode('secret');
     const fr = forceResetRef.current;
     if (fr && fr.pending) {
       fr.pendingArgs = args;
@@ -1823,7 +1900,86 @@ const App = () => {
     setOverlayState(null);
   }, [applyServerOrCacheProfile, applyViewStates, changePhase, hydrateFromVaultDoc, setOfflineFlag, setOverlayState, writeUiPrefs]);
 
+  const finishRegularUnlocked = useCallback(({ uid, vault, profile, seedUiPrefs = null }) => {
+    accountModeRef.current = 'regular';
+    setAccountMode('regular');
+    sessionRef.current = { dekKey: null, keys: null };
+    ownedLocalKeysRef.current = [];
+    baseVersionRef.current = 0;
+    baseRef.current = null;
+    lastSentRef.current = null;
+    pendingSnapshotRef.current = null;
+    cleanSnapshotRef.current = null;
+    dirtyRef.current = false;
+    unsentRef.current = false;
+    inFlightRef.current = false;
+    inFlightPromiseRef.current = null;
+    editSeqRef.current = 0;
+    backoffMsRef.current = 5000;
+    lastAttemptRef.current = 0;
+    overlayRef.current = null;
+    const prefsProfile = normalizeProfilePrefs(profile || {});
+    profilePrefsRef.current = prefsProfile;
+    profileDirtyRef.current = false;
+    clientProfileRef.current = prefsProfile;
+    applyProfilePrefs(prefsProfile);
+    const vps = vault.portfolios;
+    const prefs = seedUiPrefs || readUiPrefs(uid);
+    const ids = new Set(vps.map((p) => p.id));
+    let checked = (prefs.checkedPortfolioIds || []).filter((id) => ids.has(id));
+    if (checked.length === 0 && vps[0]) checked = [vps[0].id];
+    let active = prefs.activePortfolioId;
+    if (!active || !checked.includes(active)) active = checked[0] || null;
+    uiPrefsRef.current = { viewStates: prefs.viewStates, activePortfolioId: active, checkedPortfolioIds: checked };
+    applyViewStates(prefs.viewStates);
+    vaultRef.current = vault;
+    hydrateFromVaultDoc(vault, checked, active);
+    writeUiPrefs(uid, uiPrefsRef.current);
+    hydratingUserRef.current = uid;
+    isHydratingRef.current = false;
+    changePhase('unlocked');
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) setOfflineFlag(true); else setOfflineFlag(false);
+    setOverLimitState(null);
+    setOverlayState(null);
+  }, [applyProfilePrefs, applyViewStates, changePhase, hydrateFromVaultDoc, setOfflineFlag, setOverlayState, writeUiPrefs]);
+
+  const openRegularAccount = useCallback(async (uid, profile, { runId = null, seedViewStates = null } = {}) => {
+    accountModeRef.current = 'regular';
+    setAccountMode('regular');
+    setCacheStatusAndRef('absent', null);
+    setCacheDamagedNotice(false);
+    const ensured = await ensureDefaultRegularPortfolio(supabase, uid);
+    if (runId !== null && runId !== bootRunRef.current) return false;
+    if (!ensured.ok) {
+      setBootError({ type: ensured.offline ? 'unreachable' : 'error', message: ensured.error || 'Could not load account data' });
+      changePhase('unlock');
+      return false;
+    }
+    const lv = await loadLegacyVault(supabase, uid);
+    if (runId !== null && runId !== bootRunRef.current) return false;
+    if (!lv.ok) {
+      setBootError({ type: lv.offline ? 'unreachable' : 'error', message: lv.error || 'Could not load account data' });
+      changePhase('unlock');
+      return false;
+    }
+    const mapped = mapLegacyToVault(lv.snapshot, { now: new Date().toISOString(), idMap: {} });
+    if (!mapped.ok) {
+      setBootError({ type: 'error', message: mapped.error || 'Could not load account data' });
+      changePhase('unlock');
+      return false;
+    }
+    if (mapped.dropped && mapped.dropped.length > 0) {
+      const n = mapped.dropped.length;
+      setUiNotice(`${n} invalid portfolio row${n === 1 ? '' : 's'} could not be loaded and will be removed on the next save.`);
+    }
+    let seed = null;
+    if (seedViewStates && !hasStoredUiPrefs(uid)) seed = migrationUiPrefs(seedViewStates, mapped.vault);
+    finishRegularUnlocked({ uid, vault: mapped.vault, profile, seedUiPrefs: seed });
+    return true;
+  }, [changePhase, finishRegularUnlocked]);
+
   const checkLeftovers = useCallback(async (uid) => {
+    if (accountModeRef.current === 'regular') return;
     if (!supabase || !uid) return;
     try {
       const bs = await checkBootState(supabase, uid);
@@ -1887,14 +2043,6 @@ const App = () => {
     setBootError(null);
     setLeftoverInfo(null);
 
-    if (!hasCryptoSupport()) {
-      prepareUser('signed-in');
-      isHydratingRef.current = true;
-      setBootError({ type: 'unsupported' });
-      changePhase('unlock');
-      return;
-    }
-
     const cacheRes = readVaultCache(uid);
     setCacheStatusAndRef(cacheRes.status, cacheRes.status === 'ok' ? cacheRes.cache : null);
     if (cacheRes.status === 'damaged') setCacheDamagedNotice(true);
@@ -1911,6 +2059,7 @@ const App = () => {
       setOfflineMode(true);
       setOfflineFlag(true);
       if (cacheRes.status === 'ok') {
+        if (!hasCryptoSupport()) { setBootError({ type: 'unsupported' }); changePhase('unlock'); return; }
         updateClientProfile(cacheRes.cache.profile);
         applyProfilePrefs(normalizeProfilePrefs(cacheRes.cache.profile));
         setBootState({ vaultKeysRow: cacheRes.cache.keys, vaultsRowExists: true, offline: true });
@@ -1932,6 +2081,7 @@ const App = () => {
       if (profRes.offline) {
         setOfflineMode(true); setOfflineFlag(true);
         if (cacheRes.status === 'ok') {
+          if (!hasCryptoSupport()) { setBootError({ type: 'unsupported' }); changePhase('unlock'); return; }
           updateClientProfile(cacheRes.cache.profile);
           applyProfilePrefs(normalizeProfilePrefs(cacheRes.cache.profile));
           setBootState({ vaultKeysRow: cacheRes.cache.keys, vaultsRowExists: true, offline: true });
@@ -1955,6 +2105,7 @@ const App = () => {
       if (bs.offline) {
         setOfflineMode(true); setOfflineFlag(true);
         if (cacheRes.status === 'ok') {
+          if (!hasCryptoSupport()) { setBootError({ type: 'unsupported' }); changePhase('unlock'); return; }
           applyProfilePrefs(normalizeProfilePrefs(cacheRes.cache.profile));
           setBootState({ vaultKeysRow: cacheRes.cache.keys, vaultsRowExists: true, offline: true });
           changePhase('unlock');
@@ -1970,6 +2121,19 @@ const App = () => {
       return;
     }
     setBootState(bs);
+    if (!bs.vaultKeysRow && !bs.vaultsRowExists && bs.regularModeMarked) {
+      updateClientProfile(profRes.profile);
+      await openRegularAccount(uid, profRes.profile, { runId, seedViewStates: bs.viewStates });
+      return;
+    }
+    if (bs.vaultKeysRow || bs.vaultsRowExists) {
+      if (!hasCryptoSupport()) {
+        if (cacheRes.status === 'ok') updateClientProfile(cacheRes.cache.profile);
+        setBootError({ type: 'unsupported' });
+        changePhase('unlock');
+        return;
+      }
+    }
     if (bs.vaultKeysRow) {
       const validated = validateVaultKeysRow(bs.vaultKeysRow, uid);
       if (!validated.ok) {
@@ -1995,14 +2159,10 @@ const App = () => {
       changePhase('vault-without-keys');
       return;
     }
-    if (bs.hasLegacyPortfolios) {
-      updateClientProfile(profRes.profile);
-      changePhase('migration');
-      return;
-    }
     updateClientProfile(profRes.profile);
-    changePhase('setup');
-  }, [applyProfilePrefs, changePhase, prepareUser, resetSensitiveState, setOfflineFlag, setOverlayState]);
+    setAccountChoiceError(null);
+    changePhase('account-mode');
+  }, [applyProfilePrefs, changePhase, openRegularAccount, prepareUser, resetSensitiveState, setOfflineFlag, setOverlayState]);
 
   // helper that mirrors resetSensitiveState but preserves the signed-in user object
   function resetSensitiveStateKeepUser(_setU, u) {
@@ -2821,6 +2981,10 @@ const App = () => {
   }, [canAutoSave, enterGuest, isValidSession, resetForUserChange]);
 
   const lockVault = useCallback(async () => {
+    if (accountModeRef.current === 'regular') {
+      await signOut();
+      return;
+    }
     // First mint+write teardown cache snapshot in current epoch
     if (dirtyRef.current || pendingSnapshotRef.current) {
       const teardown = await mintTeardownSnapshot();
@@ -2844,12 +3008,19 @@ const App = () => {
     }
     setUnlockPassphrase(''); setUnlockRecovery(''); setUnlockError(null);
     changePhase('unlock');
-  }, [applyProfilePrefs, changePhase, mintTeardownSnapshot, resetSensitiveState]);
+  }, [applyProfilePrefs, changePhase, mintTeardownSnapshot, resetSensitiveState, signOut]);
 
   // ─── Retry / conflict / missing / rollback handlers ─────────────────────
 
   const handleTerminalRetry = useCallback(async () => {
     if (!isValidSession()) return;
+    if (accountModeRef.current === 'regular') {
+      setOverlayState(null);
+      backoffMsRef.current = 5000;
+      lastAttemptRef.current = 0;
+      if (dirtyRef.current || unsentRef.current) scheduleSaveRef.current?.(0);
+      return;
+    }
     const ov = overlayRef.current;
     const uid = userIdRef.current;
     if (!uid) return;
@@ -6248,6 +6419,39 @@ const App = () => {
     if (userRef.current) bootUser(userRef.current);
   }, [bootUser]);
 
+  const handleChooseRegular = useCallback(async () => {
+    const uid = userIdRef.current || userRef.current?.id;
+    if (!uid || !supabase || accountChoiceBusy) return;
+    const runId = bootRunRef.current;
+    const stillCurrent = () => runId === bootRunRef.current && userRef.current?.id === uid;
+    setAccountChoiceBusy(true);
+    setAccountChoiceError(null);
+    const marker = await setRegularModeMarker(supabase, uid, bootState?.viewStates || {});
+    if (!stillCurrent()) return;
+    if (!marker.ok) {
+      setAccountChoiceBusy(false);
+      setAccountChoiceError(marker.offline ? 'Could not reach sync service. Check your connection and try again.' : (marker.error || 'Could not set account type'));
+      return;
+    }
+    const ok = await openRegularAccount(uid, clientProfileRef.current || { dark_mode: false, display_currency: 'EUR' }, {
+      runId,
+      seedViewStates: bootState?.viewStates || {},
+    });
+    if (!stillCurrent()) return;
+    setAccountChoiceBusy(false);
+    if (!ok) setAccountChoiceError('Could not open the regular account. Retry.');
+  }, [accountChoiceBusy, bootState, openRegularAccount]);
+
+  const handleChooseSecret = useCallback(() => {
+    if (accountChoiceBusy) return;
+    if (!hasCryptoSupport()) {
+      setAccountChoiceError('Secret accounts require a browser with Web Crypto, CompressionStream, and DecompressionStream support.');
+      return;
+    }
+    setAccountChoiceError(null);
+    changePhase(bootState?.hasLegacyPortfolios ? 'migration' : 'setup');
+  }, [accountChoiceBusy, bootState, changePhase]);
+
   // ─── Incomplete-setup cached Restore ─────────────────────────────────────
 
   const handleIncompleteRestoreSubmit = useCallback(async () => {
@@ -6594,6 +6798,124 @@ const App = () => {
       return { ok: false, error: settingsCurrentPass ? 'Wrong passphrase or damaged key data' : 'Wrong recovery code or damaged key data' };
     }
   };
+
+  const loadApiKeys = useCallback(async () => {
+    const uid = userIdRef.current || userRef.current?.id;
+    if (!uid || !supabase) return;
+    setApiKeysBusy(true);
+    setApiKeysError(null);
+    const res = await listApiKeys(supabase, uid);
+    setApiKeysBusy(false);
+    if (!res.ok) {
+      setApiKeysError(res.offline ? 'Could not reach sync service. Retry.' : (res.error || 'Could not load API keys'));
+      return;
+    }
+    setApiKeys(res.keys);
+  }, []);
+
+  const openSecurityModal = useCallback(() => {
+    setSecurityOpen(true);
+    setSettingsError(null);
+    setSettingsMsg(null);
+    setAboutOpen(false);
+    if (accountModeRef.current === 'regular') {
+      setRevealedKey(null);
+      setKeyCopied(false);
+      setNewKeyName('');
+      loadApiKeys();
+    }
+  }, [loadApiKeys]);
+
+  const handleCreateApiKey = useCallback(async (e) => {
+    e?.preventDefault?.();
+    if (apiKeysBusy) return;
+    const uid = userIdRef.current || userRef.current?.id;
+    if (!uid || !supabase) return;
+    const c = globalThis.crypto;
+    if (!c || typeof c.getRandomValues !== 'function' || !c.subtle || typeof c.subtle.digest !== 'function') {
+      setApiKeysError('API keys require Web Crypto support in this browser.');
+      return;
+    }
+    setApiKeysBusy(true);
+    setApiKeysError(null);
+    let raw;
+    let hash;
+    try {
+      const bytes = new Uint8Array(32);
+      c.getRandomValues(bytes);
+      raw = 'inv_' + Array.from(bytes).map((b) => b.toString(16).padStart(2, '0')).join('');
+      const hashBuf = await c.subtle.digest('SHA-256', new TextEncoder().encode(raw));
+      hash = Array.from(new Uint8Array(hashBuf)).map((b) => b.toString(16).padStart(2, '0')).join('');
+    } catch {
+      setApiKeysBusy(false);
+      setApiKeysError('Could not generate API key');
+      return;
+    }
+    const name = newKeyName.trim() || 'Untitled';
+    const res = await createApiKey(supabase, uid, name, hash);
+    setApiKeysBusy(false);
+    if (!res.ok) {
+      setApiKeysError(res.offline ? 'Could not reach sync service. Retry.' : (res.error || 'Could not create API key'));
+      return;
+    }
+    setApiKeys((prev) => [...prev, res.key]);
+    setRevealedKey(raw);
+    setKeyCopied(false);
+    setNewKeyName('');
+  }, [apiKeysBusy, newKeyName]);
+
+  const handleDeleteApiKey = useCallback(async (keyId) => {
+    if (!supabase || apiKeysBusy) return;
+    setApiKeysBusy(true);
+    setApiKeysError(null);
+    const res = await deleteApiKey(supabase, keyId);
+    setApiKeysBusy(false);
+    if (!res.ok) {
+      setApiKeysError(res.offline ? 'Could not reach sync service. Retry.' : (res.error || 'Could not delete API key'));
+      return;
+    }
+    setApiKeys((prev) => prev.filter((k) => k.id !== keyId));
+  }, [apiKeysBusy]);
+
+  const copyRevealedKey = useCallback(async () => {
+    if (!revealedKey) return;
+    try {
+      await navigator.clipboard.writeText(revealedKey);
+      setKeyCopied(true);
+      setTimeout(() => setKeyCopied(false), 2000);
+    } catch {
+      setApiKeysError('Could not copy the key to the clipboard');
+    }
+  }, [revealedKey]);
+
+  const handleStartSecretMigration = useCallback(async () => {
+    if (settingsBusy || accountModeRef.current !== 'regular') return;
+    if (!window.confirm('Migrate to a secret account? Your portfolio will be encrypted end-to-end and all existing API keys will be deleted.')) return;
+    setSettingsBusy(true);
+    setSettingsError(null);
+    setSettingsMsg(null);
+    if (dirtyRef.current || unsentRef.current) {
+      lastAttemptRef.current = 0;
+      try {
+        await raceWithTimeout(Promise.resolve(runSaveAttemptRef.current?.()), 10000);
+      } catch { /* checked via dirty flags */ }
+      if (dirtyRef.current || unsentRef.current) {
+        setSettingsBusy(false);
+        setSettingsError('Unsaved changes could not be saved. Check your connection and retry.');
+        return;
+      }
+    }
+    const keepUserObj = userRef.current;
+    const savedProfile = normalizeProfilePrefs(clientProfileRef.current || profilePrefsRef.current);
+    resetSensitiveState({ keepUser: true, keepPrefs: true });
+    clientProfileRef.current = savedProfile;
+    profilePrefsRef.current = savedProfile;
+    userRef.current = keepUserObj;
+    setUser(keepUserObj);
+    setSettingsBusy(false);
+    setSecurityOpen(false);
+    changePhase('migration');
+  }, [changePhase, resetSensitiveState, settingsBusy]);
 
   const handleChangePassphrase = useCallback(async () => {
     if (settingsBusy) return;
@@ -7399,7 +7721,7 @@ const App = () => {
               )}
             </div>
           )}
-          <button onClick={signOut} className="w-full py-2 text-xs font-bold text-slate-400 hover:text-slate-600">Sign out</button>
+          <button onClick={signOut} disabled={accountChoiceBusy} className="w-full py-2 text-xs font-bold text-slate-400 hover:text-slate-600 disabled:opacity-40">Sign out</button>
         </>
       ))}
     </div>
@@ -7639,6 +7961,51 @@ const App = () => {
   ));
 
 
+  const renderAccountModeScreen = () => {
+    const legacy = !!bootState?.hasLegacyPortfolios;
+    return renderAuthFrame(legacy ? 'Choose account type' : 'Choose how to save your portfolio', (
+      <div className="space-y-3">
+        <p className="text-xs text-slate-500 dark:text-slate-400">
+          {legacy
+            ? 'This account has portfolio data stored without end-to-end encryption. Choose how to keep using it.'
+            : 'Pick how this account stores your portfolio on the server.'}
+        </p>
+        <div className="space-y-2">
+          <button
+            type="button"
+            onClick={handleChooseRegular}
+            disabled={accountChoiceBusy}
+            className="w-full text-left p-3 rounded-2xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800/60 hover:bg-blue-50 dark:hover:bg-blue-900/20 disabled:opacity-50 space-y-1"
+          >
+            <span className="block text-sm font-black">{legacy ? 'Keep regular account' : 'Use regular account'}</span>
+            <span className="block text-[11px] text-slate-500 dark:text-slate-400">Portfolio data syncs to the server without end-to-end encryption. API keys are available.</span>
+          </button>
+          <button
+            type="button"
+            onClick={handleChooseSecret}
+            disabled={accountChoiceBusy}
+            className="w-full text-left p-3 rounded-2xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800/60 hover:bg-blue-50 dark:hover:bg-blue-900/20 disabled:opacity-50 space-y-1"
+          >
+            <span className="block text-sm font-black">{legacy ? 'Migrate to secret account' : 'Set up secret account'}</span>
+            <span className="block text-[11px] text-slate-500 dark:text-slate-400">End-to-end encrypted vault: only ciphertext is stored on the server. API keys are not available.</span>
+          </button>
+        </div>
+        {legacy && (
+          <p className="text-[11px] text-slate-500 dark:text-slate-400">
+            Choosing regular keeps your existing portfolio and API keys. Choosing secret migrates your portfolio into an encrypted vault and deletes existing API keys.
+          </p>
+        )}
+        {accountChoiceBusy && (
+          <p className="text-[11px] font-bold text-slate-500 dark:text-slate-400 flex items-center gap-2">
+            <Loader2 className="w-3.5 h-3.5 animate-spin" /> Loading account…
+          </p>
+        )}
+        {accountChoiceError && <p role="alert" className="text-xs font-bold text-rose-500">{accountChoiceError}</p>}
+        <button onClick={signOut} className="w-full py-2 text-xs font-bold text-slate-400 hover:text-slate-600">Sign out</button>
+      </div>
+    ));
+  };
+
   if (authPhase === 'checking') {
     // Neutral splash: no portfolio UI, no profile-, title-, or account-derived content.
     return (
@@ -7647,6 +8014,9 @@ const App = () => {
         <span className="sr-only">Checking your session…</span>
       </div>
     );
+  }
+  if (authPhase === 'account-mode') {
+    return renderAccountModeScreen();
   }
   if (authPhase === 'setup' || authPhase === 'migration') {
     return renderAuthFrame(authPhase === 'setup' ? 'Set up end-to-end encryption' : 'Migrate to end-to-end encryption', (
@@ -8049,7 +8419,7 @@ Record your wealth. Stocks use real market data from Yahoo Finance.
                   {user && authPhase === 'unlocked' && (
                   <div className="space-y-2 pt-2 border-t border-slate-100 dark:border-slate-700">
                     <button
-                      onClick={() => { setSecurityOpen(true); setSettingsError(null); setSettingsMsg(null); setAboutOpen(false); }}
+                      onClick={openSecurityModal}
                       className="w-full flex items-center gap-3 px-3 py-2.5 rounded-xl bg-slate-50 dark:bg-slate-700 hover:bg-slate-100 dark:hover:bg-slate-600 transition-colors"
                     >
                       <ShieldCheck className="w-4 h-4 text-slate-600 dark:text-slate-300" />
@@ -10064,7 +10434,8 @@ labelFormatter={(l) => new Date(l).toLocaleDateString('en-US', { year: 'numeric'
                         let publicUrl = null;
                         // Upload to Supabase Storage for shareable link
                         if (supabase) {
-                          const fileName = user ? `${user.id}/${crypto.randomUUID()}.png` : `guest/${crypto.randomUUID()}.png`;
+                          const shareId = genId();
+                          const fileName = user ? `${user.id}/${shareId}.png` : `guest/${shareId}.png`;
                           const { error } = await supabase.storage.from('screenshots').upload(fileName, blob, {
                             contentType: 'image/png',
                             cacheControl: '31536000',
@@ -10125,7 +10496,7 @@ labelFormatter={(l) => new Date(l).toLocaleDateString('en-US', { year: 'numeric'
       {/* ── E2E notices & overlays ─────────────────────────────────────── */}
       {offline && (
         <div className="fixed top-2 left-1/2 -translate-x-1/2 z-40 px-3 py-1 rounded-full bg-amber-100 dark:bg-amber-900/60 text-amber-800 dark:text-amber-200 text-[11px] font-bold shadow">
-          Offline — changes are saved locally and will sync when reconnected
+          {accountMode === 'regular' ? 'Offline — changes are not saved yet and will sync when reconnected' : 'Offline — changes are saved locally and will sync when reconnected'}
         </div>
       )}
       {uiNotice && (
@@ -10220,6 +10591,89 @@ labelFormatter={(l) => new Date(l).toLocaleDateString('en-US', { year: 'numeric'
               <h3 className="text-xs font-bold uppercase tracking-widest text-blue-600 flex items-center gap-2"><ShieldCheck className="w-4 h-4" /> Security</h3>
               <button onClick={() => setSecurityOpen(false)} aria-label="Close security settings" className="text-slate-400 hover:text-slate-600 dark:hover:text-slate-300 p-1"><X className="w-5 h-5" /></button>
             </div>
+            {accountMode === 'regular' ? (
+              <div className="space-y-4">
+                <div className="text-[11px] leading-relaxed text-slate-500 dark:text-slate-400 bg-slate-50 dark:bg-slate-900/50 rounded-xl p-3">
+                  Regular account: portfolio data is stored on the server without end-to-end encryption and syncs automatically. API keys can read your portfolio through the API. No passphrase is required.
+                </div>
+                <div className="space-y-2">
+                  <div className="flex items-center justify-between">
+                    <p className="text-[10px] font-bold uppercase tracking-widest text-slate-400">API keys</p>
+                    {apiKeysBusy && <Loader2 className="w-3.5 h-3.5 animate-spin text-slate-400" />}
+                  </div>
+                  {revealedKey && (
+                    <div className="bg-amber-50 dark:bg-amber-900/20 border border-amber-200 dark:border-amber-800 rounded-xl p-2.5 space-y-1.5">
+                      <p className="text-[10px] font-bold text-amber-700 dark:text-amber-400">Copy this key — it won't be shown again.</p>
+                      <div className="flex gap-1">
+                        <code className="flex-1 text-[10px] bg-white dark:bg-slate-800 rounded-lg px-2 py-1.5 font-mono text-slate-700 dark:text-slate-300 break-all select-all">{revealedKey}</code>
+                        <button
+                          type="button"
+                          onClick={copyRevealedKey}
+                          className="p-1.5 rounded-lg bg-white dark:bg-slate-800 hover:bg-slate-100 dark:hover:bg-slate-700 text-slate-500 flex-shrink-0"
+                          title="Copy"
+                        >
+                          {keyCopied ? <Check className="w-3.5 h-3.5 text-emerald-500" /> : <Copy className="w-3.5 h-3.5" />}
+                        </button>
+                      </div>
+                    </div>
+                  )}
+                  {apiKeys.length === 0 && !apiKeysBusy && (
+                    <p className="text-[11px] text-slate-400">No API keys yet.</p>
+                  )}
+                  {apiKeys.map((k) => (
+                    <div key={k.id} className="flex items-center gap-2 px-2.5 py-2 rounded-xl bg-slate-50 dark:bg-slate-700/50">
+                      <div className="flex-1 min-w-0">
+                        <p className="text-[11px] font-bold text-slate-600 dark:text-slate-300 truncate">{k.name}</p>
+                        <p className="text-[10px] text-slate-400 flex items-center gap-1">
+                          <Clock className="w-2.5 h-2.5" />
+                          {k.last_used_at ? `Used ${new Date(k.last_used_at).toLocaleDateString()}` : 'Never used'}
+                        </p>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => handleDeleteApiKey(k.id)}
+                        disabled={apiKeysBusy}
+                        className="p-1.5 rounded-lg text-slate-400 hover:text-rose-500 hover:bg-rose-50 dark:hover:bg-rose-900/20 disabled:opacity-40"
+                        title="Delete key"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                  ))}
+                  <form className="flex gap-1.5" onSubmit={handleCreateApiKey}>
+                    <input
+                      value={newKeyName}
+                      onChange={(e) => setNewKeyName(e.target.value)}
+                      placeholder="Key name…"
+                      disabled={apiKeysBusy}
+                      className="flex-1 bg-slate-100 dark:bg-slate-700 rounded-xl px-3 py-2 text-xs font-bold text-slate-700 dark:text-slate-200 placeholder:text-slate-400 outline-none focus:ring-2 focus:ring-blue-500 disabled:opacity-50"
+                    />
+                    <button
+                      type="submit"
+                      disabled={apiKeysBusy}
+                      className="px-3 py-2 rounded-xl bg-blue-600 text-white hover:bg-blue-700 text-xs font-bold disabled:opacity-50"
+                    >Generate</button>
+                  </form>
+                  {apiKeysError && <p role="alert" className="text-xs font-bold text-rose-500">{apiKeysError}</p>}
+                </div>
+                {settingsError && <p role="alert" className="text-xs font-bold text-rose-500">{settingsError}</p>}
+                {settingsMsg && <p role="status" className="text-xs font-bold text-emerald-600">{settingsMsg}</p>}
+                <p className="text-[11px] text-slate-400">The JSON backup is an unencrypted file containing your full vault — store it somewhere private.</p>
+                <div className="flex flex-col sm:flex-row gap-2 border-t border-slate-100 dark:border-slate-700 pt-3">
+                  <button
+                    onClick={() => { if (vaultRef.current) exportVaultBackup(vaultRef.current); }}
+                    disabled={!vaultRef.current}
+                    className="flex-1 py-2.5 rounded-xl bg-slate-100 dark:bg-slate-700 text-slate-700 dark:text-slate-200 text-xs font-bold disabled:opacity-40"
+                  >Download backup (JSON)</button>
+                  <button
+                    onClick={handleStartSecretMigration}
+                    disabled={settingsBusy || apiKeysBusy}
+                    className="flex-1 py-2.5 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-xs font-bold disabled:opacity-50"
+                  >{settingsBusy ? 'Preparing migration…' : 'Migrate to secret'}</button>
+                </div>
+              </div>
+            ) : (
+            <>
             <div className="text-[11px] leading-relaxed text-slate-500 dark:text-slate-400 bg-slate-50 dark:bg-slate-900/50 rounded-xl p-3">
               Note: this does not rotate the DEK, revoke other unlocked devices, or invalidate previously cached local copies on other devices. There is no DEK rotation and no device revocation. A leaked DEK is not fixed by a passphrase change. Old passphrases may still unlock offline copies already cached on other devices until they reconnect and refresh vault keys. Deleting your Google account and signing up again with the same email creates a new account (a new user id), and the old vault and passphrase cannot be recovered.
             </div>
@@ -10330,6 +10784,8 @@ labelFormatter={(l) => new Date(l).toLocaleDateString('en-US', { year: 'numeric'
                 className="flex-1 py-2.5 rounded-xl bg-slate-900 dark:bg-slate-200 text-white dark:text-slate-900 text-xs font-bold"
               >Lock</button>
             </div>
+            </>
+            )}
           </div>
         </div>
       )}
