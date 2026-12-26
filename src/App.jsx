@@ -14,14 +14,40 @@ import {
   ShoppingCart, HandCoins, Trash2, Pencil, Plus, Minus, Upload, Download, Sparkles, ShieldCheck,
   LogIn, LogOut, Cloud, Github, Heart, Moon, Sun, FileText, Menu, Coffee, RefreshCw,
   ChevronLeft, ChevronRight, Share2, Camera, Check, Link, ExternalLink, Maximize2, Minimize2,
-  Landmark, Eye, EyeOff, FolderOpen, ChevronDown, Key, Copy, Clock,
+  Landmark, Eye, EyeOff, FolderOpen, ChevronDown,
 } from 'lucide-react';
 import { toPng } from 'html-to-image';
 import { searchTickers, fetchPrices, fetchQuote, fetchIntradayPrices, fetchExchangeRates } from './api';
 import { simulate, computeStats } from './simulation';
 import { supabase } from './supabase';
-import { ensureProfile, loadPortfolioData, upsertAsset, deleteAsset, insertTransaction, updateTransaction, moveTransaction, deleteTransaction, bulkInsertTransactions, updateProfile, createPortfolio, renamePortfolio, deletePortfolio as deletePortfolioDb, createApiKey, listApiKeys, deleteApiKey } from './db';
+import {
+  PBKDF2_ITERATIONS, MAX_PLAINTEXT_BYTES, MAX_CIPHERTEXT_CHARS, MAX_CACHE_CIPHERTEXT_CHARS,
+  deriveKek, dekAad, recoveryAad, vaultAad, wrapDek, unwrapDek, generateDek, generateRecoveryCode,
+  normalizeRecoveryCode, encryptVault, decryptVault, sanitizeTx, validateVault, validateVaultKeysRow,
+  coerceLegacyDate, b64encode, exportDekBytes, importDekKey, bytesEqual,
+} from './crypto';
+import {
+  getGuestLocalPortfolio, readVaultCache, writeVaultCache, clearVaultCache, clearCurrentUserLocalKeys,
+  sha256Hex, readUiPrefs, writeUiPrefs, exportVaultBackup, ensureProfileRow, checkBootState,
+  countLegacyRows, fetchLegacyIdentity, loadLegacyVault, fetchVaultKeys, fetchVault, createVaultRpc,
+  updateVaultKeys, updateProfile as updateProfileDb, deleteOwnVaultRows, cleanupAfterMigration,
+  cleanupStaleProfile, saveVault, insertVaultSnapshot, normalizeProfilePrefs, mapLegacyToVault,
+  guestLocalToVaultPortfolio, dedupePortfolioNames, normalizeImportedAsset, readLegacyMirrors,
+  diffMirrorAgainstLegacy,
+} from './vaultDb';
 import { Analytics } from '@vercel/analytics/react';
+
+// AI edge functions are called through our own /api/ai proxy (works for guests too)
+async function invokeAi(fn, body) {
+  const res = await fetch(`/api/ai/${fn}`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body),
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(data.error || `AI request failed (${res.status})`);
+  return data;
+}
 
 const COLORS = [
   '#3b82f6', '#8b5cf6', '#10b981', '#f59e0b',
@@ -259,8 +285,10 @@ const IntradayPricePicker = ({ ticker, date, price, onPriceChange, accentColor =
   // Fetch intraday data when expanded and ticker+date are available
   useEffect(() => {
     if (!expanded || !ticker || !date) return;
+    let cancelled = false;
     setLoading(true);
     fetchIntradayPrices(ticker, date).then((result) => {
+      if (cancelled) return;
       if (result) {
         setIntradayData(result.prices || []);
         if (result.currency) setPriceCurrency(result.currency);
@@ -269,9 +297,11 @@ const IntradayPricePicker = ({ ticker, date, price, onPriceChange, accentColor =
       }
       setLoading(false);
     }).catch(() => {
+      if (cancelled) return;
       setIntradayData([]);
       setLoading(false);
     });
+    return () => { cancelled = true; };
   }, [expanded, ticker, date]);
 
   if (price == null && !expanded) {
@@ -392,13 +422,124 @@ const IntradayPricePicker = ({ ticker, date, price, onPriceChange, accentColor =
 
 const LS_KEY = 'investo-portfolio';
 const lsKeyFor = (pid) => pid ? `investo-portfolio-${pid}` : LS_KEY;
-let savedPortfolio = null;
-try {
-  const raw = localStorage.getItem(LS_KEY);
-  if (raw) savedPortfolio = JSON.parse(raw);
-} catch { /* ignore */ }
-
-const genId = () => crypto.randomUUID();
+const GUEST_RAW_FILENAME = 'investo-guest-raw.txt';
+const UNDO_DELAY_MS = 5000;
+const SAVE_DEBOUNCE_MS = 400;
+const sharesModeInputValid = (shares, price) => {
+  const s = Number(shares);
+  const p = Number(price);
+  return shares != null && shares !== '' && Number.isFinite(s) && s > 0
+    && price != null && price !== '' && Number.isFinite(p) && p >= 0;
+};
+const hasCryptoSupport = () =>
+  typeof globalThis.crypto !== 'undefined' &&
+  !!globalThis.crypto.subtle &&
+  typeof globalThis.CompressionStream === 'function' &&
+  typeof globalThis.DecompressionStream === 'function';
+const genId = () => {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') return crypto.randomUUID();
+  // ponytail: non-crypto guest fallback for v4-shaped canonical UUIDs when randomUUID is absent
+  const hex = (n) => Array.from({ length: n }, () => Math.floor(Math.random() * 16).toString(16)).join('');
+  const variant = (8 + Math.floor(Math.random() * 4)).toString(16);
+  return `${hex(8)}-${hex(4)}-4${hex(3)}-${variant}${hex(3)}-${hex(12)}`;
+};
+const UUID_SHAPE_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+const guestCanonicalTxId = (id, otherTxs = []) => {
+  let cand = typeof id === 'string' ? id.toLowerCase() : null;
+  if (!cand || !UUID_SHAPE_RE.test(cand)) cand = genId();
+  const used = new Set(otherTxs.map((t) => t && t.id).filter((v) => typeof v === 'string'));
+  while (used.has(cand)) cand = genId();
+  return cand;
+};
+const isPlainObj = (v) => v !== null && typeof v === 'object' && !Array.isArray(v);
+const projectRefFromUrl = () => {
+  try { return new URL(import.meta.env.VITE_SUPABASE_URL).hostname.split('.')[0]; } catch { return null; }
+};
+const authTokenKey = () => {
+  const ref = projectRefFromUrl();
+  return ref ? `sb-${ref}-auth-token` : null;
+};
+const isRetryableAuthError = (e) => {
+  if (!e) return false;
+  const name = e.name || '';
+  const status = typeof e.status === 'number' ? e.status : null;
+  if (name === 'AuthRetryableFetchError' || name === 'AbortError' || name === 'TypeError' || name === 'TimeoutError') return true;
+  if (name === 'AuthApiError') return status === 408 || status === 429 || (status != null && status >= 500);
+  if (String(name).startsWith('Auth')) return false;
+  return true;
+};
+const authStorageKeys = () => {
+  const ref = projectRefFromUrl();
+  if (!ref) return [];
+  return [`sb-${ref}-auth-token`, `sb-${ref}-auth-token-code-verifier`, `sb-${ref}-auth-token-user`];
+};
+const downloadTextFile = (filename, text, mime = 'text/plain') => {
+  try {
+    const blob = new Blob([text], { type: mime });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url; a.download = filename;
+    document.body.appendChild(a); a.click(); a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 0);
+  } catch { /* ignore */ }
+};
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const sameLegacyIdentity = (a, b) => {
+  if (!a || !b) return false;
+  if (a.digest !== b.digest) return false;
+  const arrEq = (x, y) => Array.isArray(x) && Array.isArray(y) && x.length === y.length && x.every((v, i) => v === y[i]);
+  if (!arrEq(a.portfolioIds || [], b.portfolioIds || [])) return false;
+  if (!arrEq(a.assetIds || [], b.assetIds || [])) return false;
+  if (!arrEq(a.transactionIds || [], b.transactionIds || [])) return false;
+  const ca = a.counts || {}; const cb = b.counts || {};
+  return ca.portfolios === cb.portfolios && ca.assets === cb.assets && ca.transactions === cb.transactions;
+};
+const stableStringify = (value) => {
+  if (value === null || value === undefined) return 'null';
+  if (typeof value === 'number') return Number.isFinite(value) ? JSON.stringify(value) : 'null';
+  if (typeof value !== 'object') return JSON.stringify(value);
+  if (Array.isArray(value)) return '[' + value.map(stableStringify).join(',') + ']';
+  return '{' + Object.keys(value).sort().filter((k) => value[k] !== undefined).map((k) => JSON.stringify(k) + ':' + stableStringify(value[k])).join(',') + '}';
+};
+const canonicalVaultForCompare = (v) => ({
+  schema: v?.schema,
+  portfolios: [...(v?.portfolios || [])].sort((a, b) => String(a.id).localeCompare(String(b.id))).map((p) => ({
+    id: p.id, name: p.name, createdAt: p.createdAt, updatedAt: p.updatedAt,
+    assets: [...(p.assets || [])].sort((a, b) => String(a.ticker).localeCompare(String(b.ticker))),
+    transactions: [...(p.transactions || [])].sort((a, b) => String(a.id).localeCompare(String(b.id))),
+  })),
+});
+const compareVaultDeep = (a, b) => stableStringify(canonicalVaultForCompare(a)) === stableStringify(canonicalVaultForCompare(b));
+const raceWithTimeout = (promise, ms) => Promise.race([
+  promise,
+  new Promise((_, reject) => setTimeout(() => reject(new Error('timeout')), ms)),
+]);
+const defaultViewStates = () => ({ overviewOpen: true, chartsOpen: true, summaryOpen: true, statsOpen: true, aboutOpen: false });
+const readRawLocalItem = (key) => {
+  try { return localStorage.getItem(key); } catch { return null; }
+};
+const migrationUiPrefs = (viewStates, vault) => {
+  const vs = defaultViewStates();
+  const raw = viewStates && typeof viewStates === 'object' && !Array.isArray(viewStates) ? viewStates : {};
+  for (const k of ['overviewOpen', 'chartsOpen', 'summaryOpen', 'statsOpen', 'aboutOpen']) {
+    if (typeof raw[k] === 'boolean') vs[k] = raw[k];
+  }
+  const ids = (vault?.portfolios || []).map((p) => p.id);
+  let checked = Array.isArray(raw.checkedPortfolioIds)
+    ? Array.from(new Set(raw.checkedPortfolioIds.filter((id) => typeof id === 'string' && ids.includes(id))))
+    : [];
+  if (checked.length === 0 && ids[0]) checked = [ids[0]];
+  const active = typeof raw.activePortfolioId === 'string' && checked.includes(raw.activePortfolioId)
+    ? raw.activePortfolioId
+    : (checked[0] || null);
+  return { viewStates: vs, activePortfolioId: active, checkedPortfolioIds: checked };
+};
+const normalizeUser = (u) => ({
+  id: u.id,
+  email: u.email,
+  name: (u.user_metadata?.full_name || u.email || '').split(' ')[0],
+  avatar: u.user_metadata?.avatar_url,
+});
 
 const App = () => {
   // --- Search ---
@@ -408,8 +549,8 @@ const App = () => {
   const [fetchError, setFetchError] = useState(null);
 
   // --- Portfolio ---
-  const [selectedAssets, setSelectedAssets] = useState(() => savedPortfolio?.selectedAssets || {});
-  const [transactions, setTransactions] = useState(() => savedPortfolio?.transactions || []);
+  const [selectedAssets, setSelectedAssets] = useState({});
+  const [transactions, setTransactions] = useState([]);
 
   // --- Simulation ---
   const [priceCache, setPriceCache] = useState(null);
@@ -419,9 +560,7 @@ const App = () => {
   const [sidebarOpen, setSidebarOpen] = useState(true);
   const [hiddenSeries, setHiddenSeries] = useState(new Set());
   const [showMarkers, setShowMarkers] = useState(true);
-  const [hiddenAssets, setHiddenAssets] = useState(() => {
-    try { return new Set(savedPortfolio?.hiddenAssets || []); } catch { return new Set(); }
-  });
+  const [hiddenAssets, setHiddenAssets] = useState(new Set());
   const [chartPage, setChartPage] = useState(0); // 0 = net worth, 1 = performance, 2 = line, 3 = pie, 4 = deposits vs value, 5 = returns by asset, 6 = asset price
   const CHART_PAGES = 8;
   const CHART_CATEGORIES = { all: [0, 3, 4], stocks: [1, 2, 5, 6], bank: [7] };
@@ -433,14 +572,10 @@ const App = () => {
   const [liveQuotes, setLiveQuotes] = useState({});  // { ticker: { price, date } }
   const [pieMode, setPieMode] = useState(0); // 0 = allocation, 1 = return
   const [perfMode, setPerfMode] = useState(0); // 0 = %, 1 = $
-  const [dark, setDark] = useState(() => {
-    try { return localStorage.getItem('investo-dark') === 'true'; } catch { return false; }
-  });
+  const [dark, setDark] = useState(false);
 
   // --- Currency ---
-  const [displayCurrency, setDisplayCurrency] = useState(() => {
-    try { return savedPortfolio?.displayCurrency || localStorage.getItem('investo-currency') || 'EUR'; } catch { return 'EUR'; }
-  });
+  const [displayCurrency, setDisplayCurrency] = useState('EUR');
   const [assetCurrencies, setAssetCurrencies] = useState({});  // { ticker: 'USD' | 'EUR' | ... }
   const [exchangeRates, setExchangeRates] = useState([]);      // [{ date, rate }] — EURUSD rate per day
   const exchangeRateMap = useMemo(() => {
@@ -486,24 +621,62 @@ const App = () => {
 
   const [colorPickerTicker, setColorPickerTicker] = useState(null);
   const [historyOpen, setHistoryOpen] = useState(true);
-  const [overviewOpen, setOverviewOpen] = useState(() => savedPortfolio?.viewStates?.overviewOpen ?? true);
-  const [chartsOpen, setChartsOpen] = useState(() => savedPortfolio?.viewStates?.chartsOpen ?? true);
-  const [summaryOpen, setSummaryOpen] = useState(() => savedPortfolio?.viewStates?.summaryOpen ?? true);
-  const [statsOpen, setStatsOpen] = useState(() => savedPortfolio?.viewStates?.statsOpen ?? true);
-  const [aboutOpen, setAboutOpen] = useState(() => savedPortfolio?.viewStates?.aboutOpen ?? false);
+  const [overviewOpen, setOverviewOpen] = useState(true);
+  const [chartsOpen, setChartsOpen] = useState(true);
+  const [summaryOpen, setSummaryOpen] = useState(true);
+  const [statsOpen, setStatsOpen] = useState(true);
+  const [aboutOpen, setAboutOpen] = useState(false);
   const [addTxOpen, setAddTxOpen] = useState(false);
   const [shareOpen, setShareOpen] = useState(false);
   const [shareStatus, setShareStatus] = useState(null); // 'capturing' | 'done' | 'error' | null
   const [shareResult, setShareResult] = useState(null); // { url, blob }
   const [deletedTx, setDeletedTx] = useState(null); // For undo functionality
   const [undoTimer, setUndoTimer] = useState(null);
+  const [undoPending, setUndoPending] = useState(false);
 
-  // --- API Keys ---
-  const [apiKeys, setApiKeys] = useState([]);
-  const [apiKeysOpen, setApiKeysOpen] = useState(false);
-  const [newKeyName, setNewKeyName] = useState('');
-  const [revealedKey, setRevealedKey] = useState(null); // shown once after generation
-  const [keyCopied, setKeyCopied] = useState(false);
+  // --- E2E auth / boot / sync ---
+  const [authPhase, setAuthPhase] = useState('checking');
+  const [bootState, setBootState] = useState(null);
+  const [offline, setOffline] = useState(false);
+  const [offlineMode, setOfflineMode] = useState(false);
+  const [authReady, setAuthReady] = useState(false);
+  const [unlockMode, setUnlockMode] = useState('passphrase');
+  const [unlockPassphrase, setUnlockPassphrase] = useState('');
+  const [unlockRecovery, setUnlockRecovery] = useState('');
+  const [unlockError, setUnlockError] = useState(null);
+  const [unlockBusy, setUnlockBusy] = useState(false);
+  const [bootError, setBootError] = useState(null); // { type, message }
+  const [blockingOverlay, setBlockingOverlay] = useState(null); // { type, ... }
+  const [setupState, setSetupState] = useState(null);
+  const [securityOpen, setSecurityOpen] = useState(false);
+  const [credModal, setCredModal] = useState(null);
+  const [incompleteRestore, setIncompleteRestore] = useState(null);
+  const [guestDamaged, setGuestDamaged] = useState(false);
+  const [guestInvalidNotice, setGuestInvalidNotice] = useState(null);
+  const [leftoverInfo, setLeftoverInfo] = useState(null);
+  const [overLimitState, setOverLimitState] = useState(null);
+  const [cacheDamagedNotice, setCacheDamagedNotice] = useState(false);
+  const [settingsMsg, setSettingsMsg] = useState(null);
+  const [forceResetPending, setForceResetPending] = useState(null); // recovery-unlock new credentials after verification
+  const [credentialVerification, setCredentialVerification] = useState(null);
+  const [editError, setEditError] = useState(null);
+  const [priceTouched, setPriceTouched] = useState(false);
+  const [uiNotice, setUiNotice] = useState(null);
+  const [settingsRecoveryDraft, setSettingsRecoveryDraft] = useState(null);
+  const [settingsError, setSettingsError] = useState(null);
+  const [settingsBusy, setSettingsBusy] = useState(false);
+  const [settingsCurrentPass, setSettingsCurrentPass] = useState('');
+  const [settingsNewPass, setSettingsNewPass] = useState('');
+  const [settingsNewConfirm, setSettingsNewConfirm] = useState('');
+  const [settingsCurrentRecovery, setSettingsCurrentRecovery] = useState('');
+  const [settingsRecoveryReentry, setSettingsRecoveryReentry] = useState('');
+  const [forcePass, setForcePass] = useState('');
+  const [forceConfirm, setForceConfirm] = useState('');
+  const [forceRecoveryNew, setForceRecoveryNew] = useState(null);
+  const [forceRecoveryInput, setForceRecoveryInput] = useState('');
+  const [forceStep, setForceStep] = useState('passphrase');
+  const [forceError, setForceError] = useState(null);
+  const [forceBusy, setForceBusy] = useState(false);
 
   const chartRef = useRef(null);
   const statsRef = useRef(null);
@@ -514,9 +687,2916 @@ const App = () => {
   const [statsHeight, setStatsHeight] = useState(0);
   const statsOpenHeightRef = useRef(0);
 
-  const colorIdx = useRef(savedPortfolio?.colorIdx || 0);
+  const colorIdx = useRef(0);
   const fetchedRangesRef = useRef({});  // { ticker: startDate } — tracks what we've already fetched
   const livePriceCacheRef = useRef(null);
+  const hydratingUserRef = useRef(null);
+  const undoPendingRef = useRef(false);
+
+  // --- E2E engine refs ---
+  const vaultRef = useRef(null);
+  const sessionRef = useRef({ dekKey: null, keys: null });
+  const epochRef = useRef(0);
+  const userIdRef = useRef(null);
+  const profilePrefsRef = useRef({ dark_mode: false, display_currency: 'EUR' });
+  const profileDirtyRef = useRef(false);
+  const ownedLocalKeysRef = useRef([]);
+  const baseVersionRef = useRef(0);
+  const baseRef = useRef(null);
+  const lastSentRef = useRef(null);
+  const pendingSnapshotRef = useRef(null);
+  const dirtyRef = useRef(false);
+  const unsentRef = useRef(false);
+  const inFlightRef = useRef(false);
+  const inFlightPromiseRef = useRef(null);
+  const editSeqRef = useRef(0);
+  const saveTimerRef = useRef(null);
+  const retryTimerRef = useRef(null);
+  const backoffMsRef = useRef(5000);
+  const lastAttemptRef = useRef(0);
+  const overlayRef = useRef(null);
+  const offlineRef = useRef(false);
+  const uiPrefsRef = useRef({ viewStates: defaultViewStates(), activePortfolioId: null, checkedPortfolioIds: [] });
+  const checkedIdsRef = useRef(new Set());
+  const activePidRef = useRef(null);
+  const portfoliosRef = useRef([]);
+  const guestHydratedRef = useRef(false);
+  const guestWriteArmedRef = useRef(false);
+  const guestStoreDamagedRef = useRef(false);
+  const guestRawRef = useRef(null);
+  const guestStateRef = useRef({ transactions: [], selectedAssets: {}, hiddenAssets: new Set(), displayCurrency: 'EUR', viewStates: defaultViewStates(), colorIdx: 0 });
+  const guestInvalidRowsRef = useRef([]);
+  const bootedUserRef = useRef('__none__');
+  const bootRunRef = useRef(0);
+  const voluntarySignOutRef = useRef(false);
+  const lastCacheSigRef = useRef(null);
+  const cacheRef = useRef(null);
+  const cacheStatusRef = useRef('absent');
+  const authReadyRef = useRef(false);
+  const userRef = useRef(null);
+  const pendingBootOptsRef = useRef(null);
+  const resolveAuthRef = useRef(null);
+  const authFallbackBlockedRef = useRef(false);
+  const undoTimerRef = useRef(null);
+  const deletedTxRef = useRef(null);
+  const syncingRef = useRef(false);
+  const validationNormalizedRef = useRef(false);
+  const reclaimingRef = useRef(false);
+  const authPhaseRef = useRef('checking');
+  const cleanSnapshotRef = useRef(null);
+  const guestLastSigRef = useRef(null);
+  const lastWrittenVaultSigRef = useRef(null);
+  const clientProfileRef = useRef({ dark_mode: false, display_currency: 'EUR' });
+  const localKeysNoticeRef = useRef(false);
+  const bootResolvedRef = useRef(false);
+  const draftKeysRef = useRef(null);
+  const forceResetRef = useRef(null);
+  const forceKeysWrittenRef = useRef(null);
+  const forceSendRef = useRef(null);
+  const overwriteRef = useRef(null);
+  const rollbackRestoreRef = useRef(null);
+  const overLimitIntentRef = useRef(null);
+  const overLimitResumeRef = useRef(null);
+  const recreateWithKeysRef = useRef(null);
+
+  // ─── E2E core helpers / sync engine ───────────────────────────────────────
+
+  const changePhase = useCallback((phase) => {
+    authPhaseRef.current = phase;
+    setAuthPhase(phase);
+  }, []);
+
+  const setOfflineFlag = useCallback((v) => {
+    offlineRef.current = !!v;
+    setOffline(!!v);
+  }, []);
+
+  const setOverlayState = useCallback((ov) => {
+    overlayRef.current = ov;
+    setBlockingOverlay(ov);
+    if (ov && ov.type === 'over-limit') setOverLimitState(ov);
+  }, []);
+
+  const applyViewStates = useCallback((vs) => {
+    const d = defaultViewStates();
+    const v = isPlainObj(vs) ? vs : {};
+    setOverviewOpen(typeof v.overviewOpen === 'boolean' ? v.overviewOpen : d.overviewOpen);
+    setChartsOpen(typeof v.chartsOpen === 'boolean' ? v.chartsOpen : d.chartsOpen);
+    setSummaryOpen(typeof v.summaryOpen === 'boolean' ? v.summaryOpen : d.summaryOpen);
+    setStatsOpen(typeof v.statsOpen === 'boolean' ? v.statsOpen : d.statsOpen);
+    setAboutOpen(typeof v.aboutOpen === 'boolean' ? v.aboutOpen : d.aboutOpen);
+  }, []);
+
+  const currentViewStates = useCallback(() => ({
+    overviewOpen, chartsOpen, summaryOpen, statsOpen, aboutOpen,
+  }), [overviewOpen, chartsOpen, summaryOpen, statsOpen, aboutOpen]);
+
+  const resetSensitiveState = useCallback(({ keepUser = false, keepPrefs = false } = {}) => {
+    epochRef.current += 1;
+    clearTimeout(saveTimerRef.current); saveTimerRef.current = null;
+    clearTimeout(retryTimerRef.current); retryTimerRef.current = null;
+    clearTimeout(undoTimerRef.current); undoTimerRef.current = null;
+    sessionRef.current = { dekKey: null, keys: null };
+    vaultRef.current = null;
+    baseVersionRef.current = 0;
+    baseRef.current = null;
+    lastSentRef.current = null;
+    pendingSnapshotRef.current = null;
+    cleanSnapshotRef.current = null;
+    dirtyRef.current = false;
+    unsentRef.current = false;
+    inFlightRef.current = false;
+    inFlightPromiseRef.current = null;
+    editSeqRef.current = 0;
+    backoffMsRef.current = 5000;
+    lastAttemptRef.current = 0;
+    overlayRef.current = null;
+    setBlockingOverlay(null);
+    setOverLimitState(null);
+    setCredModal(null);
+    setIncompleteRestore(null);
+    setCredentialVerification(null);
+    setForceResetPending(null);
+    forceResetRef.current = null;
+    forceKeysWrittenRef.current = null;
+    forceSendRef.current = null;
+    overwriteRef.current = null;
+    rollbackRestoreRef.current = null;
+    overLimitIntentRef.current = null;
+    overLimitResumeRef.current = null;
+    profilePrefsRef.current = { dark_mode: false, display_currency: 'EUR' };
+    profileDirtyRef.current = false;
+    undoPendingRef.current = false;
+    ownedLocalKeysRef.current = [];
+    clientProfileRef.current = { dark_mode: false, display_currency: 'EUR' };
+    validationNormalizedRef.current = false;
+    localKeysNoticeRef.current = false;
+    bootResolvedRef.current = false;
+    draftKeysRef.current = null;
+    reclaimingRef.current = false;
+    guestLastSigRef.current = null;
+    lastWrittenVaultSigRef.current = null;
+    lastCacheSigRef.current = null;
+    pendingBootOptsRef.current = null;
+    authFallbackBlockedRef.current = false;
+    voluntarySignOutRef.current = false;
+    setShareStatus(null);
+    setSettingsCurrentPass(''); setSettingsNewPass(''); setSettingsNewConfirm('');
+    setSettingsCurrentRecovery(''); setSettingsRecoveryReentry(''); setSettingsRecoveryDraft(null);
+    setSettingsError(null); setSettingsBusy(false);
+    setForcePass(''); setForceConfirm(''); setForceRecoveryNew(null); setForceRecoveryInput('');
+    setForceStep('passphrase'); setForceError(null); setForceBusy(false);
+    setSecurityOpen(false);
+    setSettingsMsg(null);
+    setSetupState(null);
+    setCacheDamagedNotice(false);
+    setCacheStatusAndRef('absent', null);
+    setUnlockError(null);
+    setUnlockBusy(false);
+    setUnlockPassphrase('');
+    setUnlockRecovery('');
+    setUnlockMode('passphrase');
+    setOfflineFlag(false);
+    setOfflineMode(false);
+    setBootState(null);
+    setBootError(null);
+    setLeftoverInfo(null);
+    setUiNotice(null);
+    setEditError(null);
+    setPriceTouched(false);
+    isHydratingRef.current = true;
+    hydratingUserRef.current = null;
+    guestHydratedRef.current = false;
+    guestWriteArmedRef.current = false;
+    guestStoreDamagedRef.current = false;
+    guestRawRef.current = null;
+    guestInvalidRowsRef.current = [];
+    setGuestDamaged(false);
+    setGuestInvalidNotice(null);
+    guestStateRef.current = { transactions: [], selectedAssets: {}, hiddenAssets: new Set(), displayCurrency: 'EUR', viewStates: defaultViewStates(), colorIdx: 0 };
+    validationNormalizedRef.current = false;
+    setTransactions([]);
+    setSelectedAssets({});
+    setHiddenAssets(new Set());
+    setPortfolios([]);
+    portfoliosRef.current = [];
+    setCheckedPortfolioIds(new Set());
+    checkedIdsRef.current = new Set();
+    setPortfolioId(null);
+    activePidRef.current = null;
+    setPriceCache(null);
+    livePriceCacheRef.current = null;
+    setChartData([]);
+    setStats([]);
+    setAssetCurrencies({});
+    setExchangeRates([]);
+    setLiveQuotes({});
+    fetchedRangesRef.current = {};
+    colorIdx.current = 0;
+    setIsSearching(false);
+    setIsSimulating(false);
+    setIsGeneratingInsights(false);
+    setOverviewOpen(true);
+    setChartsOpen(true);
+    setSummaryOpen(true);
+    setStatsOpen(true);
+    setAboutOpen(false);
+    setAiInsights(null);
+    setShareResult(null);
+    setShareStatus(null);
+    setShareOpen(false);
+    setImportText('');
+    setImportConsolidate(false);
+    setAiImportRows(null);
+    setImportAiStatus(null);
+    setQuickAddText('');
+    setQuickAddPreview(null);
+    setQuickAddVerify(true);
+    setQuickAddStatus(null);
+    setDeletedTx(null);
+    deletedTxRef.current = null;
+    setUndoPending(false);
+    setUndoTimer(null);
+    setEditingTx(null);
+    setStagedAsset(null);
+    setSellTicker(null);
+    setSearchQuery('');
+    setSearchResults([]);
+    setModalPortfolioId(null);
+    setPortfolioSwitcherOpen(false);
+    setHistoryOpen(true);
+    setAddTxOpen(false);
+    setHiddenSeries(new Set());
+    setShowMarkers(true);
+    setModalAmount(DEFAULT_AMOUNT);
+    setModalPrice(null);
+    setModalShares('');
+    setModalDate(fiveYearsAgo.toISOString().split('T')[0]);
+    setModalInputMode('amount');
+    setSidebarOpen(true);
+    setChartPage(0);
+    setChartCategory('all');
+    setChartRange('ALL');
+    setPieMode(0);
+    setPerfMode(0);
+    setPriceAssetIdx(0);
+    setFetchError(null);
+    setIsSigningOut(false);
+    setRenamingPortfolioName('');
+    setRenamingPortfolioId(null);
+    setNewPortfolioName('');
+    setColorPickerTicker(null);
+    setModalMode(null);
+    if (!keepPrefs) {
+      setDark(false);
+      setDisplayCurrency('EUR');
+      _displayCurrency = 'EUR';
+    }
+    if (!keepUser) {
+      userRef.current = null;
+      setUser(null);
+    }
+  }, [setOfflineFlag, setOverlayState]);
+
+  function setCacheStatusAndRef(status, cache) {
+    cacheStatusRef.current = status;
+    cacheRef.current = cache || null;
+  }
+
+  const currentCacheDoc = useCallback((overrides = {}) => {
+    const keys = sessionRef.current.keys;
+    const clean = cleanSnapshotRef.current;
+    const pending = !!overrides.pending;
+    const base = {
+      keys,
+      profile: { dark_mode: !!profilePrefsRef.current.dark_mode, display_currency: profilePrefsRef.current.display_currency === 'USD' ? 'USD' : 'EUR' },
+      profileDirty: !!profileDirtyRef.current,
+      pending,
+      baseVersion: baseVersionRef.current,
+      version: baseVersionRef.current,
+      nonce: clean?.nonce || '',
+      ciphertext: clean?.ciphertext || '',
+      base: baseRef.current,
+      lastSent: null,
+      ownedLocalKeys: Array.isArray(ownedLocalKeysRef.current) ? [...ownedLocalKeysRef.current] : [],
+    };
+    return { ...base, ...overrides, keys };
+  }, []);
+
+  const writeCacheDoc = useCallback((doc, { allowDamaged = false } = {}) => {
+    const uid = userIdRef.current;
+    if (!uid) return { ok: false };
+    if (cacheStatusRef.current === 'damaged' && !allowDamaged) return { ok: false };
+    const res = writeVaultCache(uid, doc);
+    if (res.ok) {
+      cacheStatusRef.current = 'ok';
+      cacheRef.current = doc;
+      lastCacheSigRef.current = JSON.stringify([doc.baseVersion, doc.version, doc.nonce, doc.ciphertext, doc.base, doc.lastSent, doc.pending]);
+    } else {
+      setUiNotice('Local backup unavailable — your encrypted cache could not be saved on this device.');
+    }
+    return res;
+  }, []);
+
+  const writePendingCacheDoc = useCallback((snapshot, overrides = {}) => {
+    if (!sessionRef.current.keys) return { ok: false };
+    const doc = currentCacheDoc({
+      pending: true,
+      baseVersion: baseVersionRef.current,
+      version: snapshot.version,
+      nonce: snapshot.nonce,
+      ciphertext: snapshot.ciphertext,
+      base: baseRef.current,
+      lastSent: lastSentRef.current,
+      ...overrides,
+    });
+    return writeCacheDoc(doc);
+  }, [currentCacheDoc, writeCacheDoc]);
+
+  const writeCleanCacheDoc = useCallback((overrides = {}) => {
+    if (!sessionRef.current.keys) return { ok: false };
+    const clean = cleanSnapshotRef.current || pendingSnapshotRef.current;
+    if (!clean) return { ok: false };
+    const doc = currentCacheDoc({
+      pending: false,
+      baseVersion: baseVersionRef.current,
+      version: baseVersionRef.current,
+      nonce: clean.nonce,
+      ciphertext: clean.ciphertext,
+      base: baseRef.current,
+      lastSent: null,
+      ...overrides,
+    });
+    return writeCacheDoc(doc);
+  }, [currentCacheDoc, writeCacheDoc]);
+
+  const refreshCachedKeys = useCallback((keys) => {
+    if (!keys) return;
+    sessionRef.current.keys = keys;
+    if (cacheStatusRef.current === 'ok' && cacheRef.current) {
+      const doc = { ...cacheRef.current, keys };
+      const res = writeVaultCache(userIdRef.current, doc);
+      if (res.ok) cacheRef.current = doc;
+    }
+  }, []);
+
+  const updateCacheProfile = useCallback(() => {
+    if (cacheStatusRef.current !== 'ok' || !cacheRef.current) return;
+    const doc = {
+      ...cacheRef.current,
+      profile: { dark_mode: !!profilePrefsRef.current.dark_mode, display_currency: profilePrefsRef.current.display_currency === 'USD' ? 'USD' : 'EUR' },
+      profileDirty: !!profileDirtyRef.current,
+    };
+    const res = writeVaultCache(userIdRef.current, doc);
+    if (res.ok) cacheRef.current = doc;
+  }, []);
+
+  const hydrateFromVaultDoc = useCallback((vault, checkedList, activePid) => {
+    const vps = Array.isArray(vault?.portfolios) ? vault.portfolios : [];
+    const checkedSet = new Set((checkedList || []).filter((id) => vps.some((p) => p.id === id)));
+    if (checkedSet.size === 0 && vps[0]) checkedSet.add(vps[0].id);
+    if (!activePid || !checkedSet.has(activePid)) activePid = [...checkedSet][0] || null;
+    portfoliosRef.current = vps;
+    checkedIdsRef.current = checkedSet;
+    activePidRef.current = activePid;
+    setPortfolios(vps.map((p) => ({ id: p.id, name: p.name })));
+    setCheckedPortfolioIds(checkedSet);
+    setPortfolioId(activePid);
+    const sa = {};
+    const hidden = new Set();
+    const txs = [];
+    vps.forEach((p) => {
+      if (!checkedSet.has(p.id)) return;
+      (p.assets || []).forEach((a) => {
+        if (!sa[a.ticker]) sa[a.ticker] = { name: a.name, color: a.color };
+        if (a.hidden) hidden.add(a.ticker);
+      });
+    });
+    vps.forEach((p) => {
+      if (!checkedSet.has(p.id)) return;
+      (p.transactions || []).forEach((tx) => {
+        txs.push({ ...tx, portfolioId: p.id });
+        if (!sa[tx.ticker]) {
+          sa[tx.ticker] = tx.ticker === CASH_TICKER
+            ? { name: 'Bank Account', color: '#6366f1' }
+            : { name: tx.ticker, color: COLORS[0] };
+        }
+      });
+    });
+    setTransactions(txs);
+    setSelectedAssets(sa);
+    setHiddenAssets(hidden);
+    colorIdx.current = Object.keys(sa).filter((t) => t !== CASH_TICKER).length;
+    setPriceCache(null);
+    livePriceCacheRef.current = null;
+    setChartData([]);
+    setStats([]);
+    setAssetCurrencies({});
+    setExchangeRates([]);
+    setLiveQuotes({});
+    fetchedRangesRef.current = {};
+    return { checkedSet, activePid };
+  }, []);
+
+  const uiPrefsForVault = useCallback((vault, overrideViewStates = null) => {
+    const uid = userIdRef.current;
+    const vps = Array.isArray(vault?.portfolios) ? vault.portfolios : [];
+    const ids = new Set(vps.map((p) => p.id));
+    let prefs = uid ? readUiPrefs(uid) : { viewStates: defaultViewStates(), activePortfolioId: null, checkedPortfolioIds: [] };
+    prefs = {
+      viewStates: overrideViewStates || prefs.viewStates,
+      activePortfolioId: prefs.activePortfolioId,
+      checkedPortfolioIds: (prefs.checkedPortfolioIds || []).filter((id) => ids.has(id)),
+    };
+    if (prefs.checkedPortfolioIds.length === 0 && vps[0]) prefs.checkedPortfolioIds = [vps[0].id];
+    if (!prefs.activePortfolioId || !prefs.checkedPortfolioIds.includes(prefs.activePortfolioId)) {
+      prefs.activePortfolioId = prefs.checkedPortfolioIds[0] || null;
+    }
+    uiPrefsRef.current = prefs;
+    if (uid) writeUiPrefs(uid, prefs);
+    applyViewStates(prefs.viewStates);
+    return prefs;
+  }, [applyViewStates]);
+
+  const persistUiPrefsNow = useCallback(() => {
+    const uid = userIdRef.current;
+    if (!uid) return;
+    const prefs = {
+      viewStates: {
+        overviewOpen, chartsOpen, summaryOpen, statsOpen, aboutOpen,
+      },
+      activePortfolioId: activePidRef.current,
+      checkedPortfolioIds: [...checkedIdsRef.current],
+    };
+    uiPrefsRef.current = prefs;
+    writeUiPrefs(uid, prefs);
+  }, [overviewOpen, chartsOpen, summaryOpen, statsOpen, aboutOpen]);
+
+  const prepareUser = useCallback((mode) => {
+    setTransactions([]);
+    setSelectedAssets({});
+    setHiddenAssets(new Set());
+    setPriceCache(null);
+    livePriceCacheRef.current = null;
+    setChartData([]);
+    setStats([]);
+    setAssetCurrencies({});
+    setExchangeRates([]);
+    setLiveQuotes({});
+    setLiveQuotes({});
+    fetchedRangesRef.current = {};
+    colorIdx.current = 0;
+    guestHydratedRef.current = false;
+    guestWriteArmedRef.current = false;
+    guestStoreDamagedRef.current = false;
+    guestRawRef.current = null;
+    guestInvalidRowsRef.current = [];
+    setGuestDamaged(false);
+    setGuestInvalidNotice(null);
+    isHydratingRef.current = true;
+    if (mode === 'guest') {
+      hydratingUserRef.current = 'guest';
+      const res = getGuestLocalPortfolio();
+      let data = null;
+      if (res.status === 'ok') data = res.data;
+      else if (res.status === 'unreadable') {
+        guestStoreDamagedRef.current = true;
+        guestRawRef.current = res.raw;
+        setGuestDamaged(true);
+      }
+      const gdata = data || {};
+      let darkV = false;
+      try { darkV = localStorage.getItem('investo-dark') === 'true'; } catch { /* ignore */ }
+      let displayCur = 'EUR';
+      if (gdata.displayCurrency === 'EUR' || gdata.displayCurrency === 'USD') displayCur = gdata.displayCurrency;
+      else {
+        try {
+          const g = localStorage.getItem('investo-currency');
+          if (g === 'EUR' || g === 'USD') displayCur = g;
+        } catch { /* ignore */ }
+      }
+      const vs = defaultViewStates();
+      if (isPlainObj(gdata.viewStates)) {
+        for (const k of Object.keys(vs)) if (typeof gdata.viewStates[k] === 'boolean') vs[k] = gdata.viewStates[k];
+      }
+      setDark(darkV);
+      _displayCurrency = displayCur;
+      setDisplayCurrency(displayCur);
+      applyViewStates(vs);
+      const assetObj = isPlainObj(gdata.selectedAssets) ? gdata.selectedAssets : {};
+      const rawTxs = Array.isArray(gdata.transactions) ? gdata.transactions : [];
+      const loadedTxs = rawTxs.map((tx) => {
+        if (!isPlainObj(tx)) return tx;
+        const d = coerceLegacyDate(tx.date);
+        if (d !== tx.date) return { ...tx, date: d };
+        return tx;
+      });
+      const hiddenSet = new Set(Array.isArray(gdata.hiddenAssets) ? gdata.hiddenAssets.filter((x) => typeof x === 'string') : []);
+      setSelectedAssets(assetObj);
+      setTransactions(loadedTxs);
+      setHiddenAssets(hiddenSet);
+      const invalidRows = [];
+      loadedTxs.forEach((tx, idx) => {
+        const v = sanitizeTx(tx);
+        if (!v.ok) invalidRows.push({ index: idx, id: tx?.id, ticker: tx?.ticker, date: tx?.date, error: v.error });
+      });
+      guestInvalidRowsRef.current = invalidRows;
+      if (invalidRows.length > 0 && data) {
+        setGuestInvalidNotice({ count: invalidRows.length, rows: invalidRows });
+      }
+      guestStateRef.current = {
+        transactions: loadedTxs,
+        selectedAssets: assetObj,
+        hiddenAssets: hiddenSet,
+        displayCurrency: displayCur,
+        viewStates: vs,
+        colorIdx: 0,
+      };
+      guestLastSigRef.current = data ? JSON.stringify(guestDocFromState(loadedTxs, assetObj, hiddenSet, displayCur, vs, 0)) : null;
+      guestHydratedRef.current = true;
+      guestWriteArmedRef.current = res.status === 'ok';
+      isHydratingRef.current = false;
+      return;
+    }
+    hydratingUserRef.current = userIdRef.current;
+    setDark(false);
+    _displayCurrency = 'EUR';
+    setDisplayCurrency('EUR');
+    applyViewStates(defaultViewStates());
+    isHydratingRef.current = false;
+  }, [applyViewStates]);
+
+  const guestDocFromState = (txs, assets, hidden, currency, vs, cIdx) => ({
+    transactions: txs,
+    selectedAssets: assets,
+    colorIdx: cIdx,
+    hiddenAssets: hidden instanceof Set ? [...hidden] : Array.isArray(hidden) ? hidden : [],
+    displayCurrency: currency,
+    viewStates: vs,
+  });
+
+  const writeGuestDocument = useCallback((doc) => {
+    try {
+      localStorage.setItem(LS_KEY, JSON.stringify(doc));
+      guestLastSigRef.current = JSON.stringify(doc);
+      return true;
+    } catch (e) {
+      console.error('Failed to save guest data:', e);
+      return false;
+    }
+  }, []);
+
+  const buildGuestDocFromRefs = useCallback((patch = {}) => {
+    const g = { ...guestStateRef.current, ...patch };
+    return guestDocFromState(
+      g.transactions,
+      g.selectedAssets,
+      g.hiddenAssets,
+      g.displayCurrency,
+      g.viewStates,
+      g.colorIdx,
+    );
+  }, []);
+
+  const persistGuestDocumentNow = useCallback((patch = {}, { mergeUndo = false } = {}) => {
+    let doc = buildGuestDocFromRefs(patch);
+    if (mergeUndo && undoPendingRef.current && deletedTxRef.current) {
+      const d = deletedTxRef.current;
+      if (!doc.transactions.some((t) => t.id === d.tx.id)) doc = { ...doc, transactions: [...doc.transactions, d.tx] };
+      if (d.removedAsset && !doc.selectedAssets[d.tx.ticker]) {
+        doc = { ...doc, selectedAssets: { ...doc.selectedAssets, ...d.removedAsset } };
+      }
+    }
+    return writeGuestDocument(doc);
+  }, [buildGuestDocFromRefs, writeGuestDocument]);
+
+  const armGuestWriteIfAllowed = useCallback(() => {
+    if (authPhaseRef.current !== 'guest' || !guestHydratedRef.current) return false;
+    if (guestStoreDamagedRef.current) return false;
+    guestWriteArmedRef.current = true;
+    return true;
+  }, []);
+
+  const markDirty = useCallback(() => {
+    dirtyRef.current = true;
+    unsentRef.current = true;
+    editSeqRef.current += 1;
+    scheduleSaveRef.current?.();
+  }, []);
+
+  // Assign later so the stable sync callbacks can call into the latest scheduler.
+  const scheduleSaveRef = useRef(null);
+
+  const clearSyncTimers = useCallback(() => {
+    clearTimeout(saveTimerRef.current); saveTimerRef.current = null;
+    clearTimeout(retryTimerRef.current); retryTimerRef.current = null;
+  }, []);
+
+  const isValidSession = useCallback(() => (
+    !!supabase && !!userIdRef.current && !!sessionRef.current.dekKey && !!sessionRef.current.keys && !!vaultRef.current
+  ), []);
+
+  const canAutoSave = useCallback(() => {
+    const ov = overlayRef.current;
+    if (!ov) return true;
+    return !['conflict', 'missing', 'rollback', 'terminal', 'rekeyed', 'missing-keys', 'cache-mismatch', 'vault-unavailable', 'format-corrupted', 'unreachable'].includes(ov.type);
+  }, []);
+
+  const mintSnapshot = useCallback(async (uid, baseVersion) => {
+    const dek = sessionRef.current.dekKey;
+    if (!dek || !vaultRef.current) return null;
+    const version = baseVersion + 1;
+    let snapshot;
+    try {
+      snapshot = await encryptVault(vaultRef.current, dek, vaultAad(uid, version));
+    } catch (e) {
+      if (String(e?.message || '').includes('plaintext exceeds')) {
+        setOverlayState({ type: 'over-limit', stage: 'plaintext' });
+        setUiNotice('Vault too large');
+      } else {
+        setUiNotice(e?.message || 'Could not encrypt vault');
+        setOverlayState({ type: 'vault-unavailable', error: e?.message || 'Could not encrypt vault' });
+      }
+      return null;
+    }
+    const out = { version, nonce: snapshot.nonce, ciphertext: snapshot.ciphertext };
+    if (snapshot.ciphertext.length > MAX_CIPHERTEXT_CHARS) {
+      pendingSnapshotRef.current = { ...out, editSeq: editSeqRef.current, overLimit: true };
+      const written = writePendingCacheDoc(out);
+      if (written.ok && editSeqRef.current === pendingSnapshotRef.current.editSeq) unsentRef.current = false;
+      setOverlayState({ type: 'over-limit', stage: 'ciphertext' });
+      setUiNotice('Vault too large');
+      return null;
+    }
+    if (overlayRef.current && overlayRef.current.type === 'over-limit') setOverlayState(null);
+    return out;
+  }, [setOverlayState, writePendingCacheDoc]);
+
+  const reconcileAfterFailedSave = useCallback(async (uid, epoch) => {
+    if (!isValidSession()) return 'invalid';
+    const res = await fetchVault(supabase, uid);
+    if (epoch !== epochRef.current) return 'stale';
+    if (!res.ok) return res.offline ? 'offline' : 'error';
+    if (!res.row) { setOverlayState({ type: 'missing' }); return 'missing'; }
+    const serverRef = { version: res.row.version, nonce: res.row.nonce, sha256: await sha256Hex(res.row.ciphertext) };
+    if (epoch !== epochRef.current) return 'stale';
+    const lastSent = lastSentRef.current;
+    const base = baseRef.current;
+    if (lastSent && refsEqualRef(serverRef, lastSent)) {
+      baseVersionRef.current = serverRef.version;
+      baseRef.current = serverRef;
+      lastSentRef.current = null;
+      pendingSnapshotRef.current = null;
+      return 'matched-sent';
+    }
+    if (refsEqualRef(serverRef, base)) {
+      pendingSnapshotRef.current = null;
+      return 'matched-base';
+    }
+    setOverlayState({ type: 'conflict', serverVersion: res.row.version });
+    return 'conflict';
+  }, [isValidSession, setOverlayState]);
+
+  function refsEqualRef(a, b) {
+    return !!a && !!b && a.version === b.version && a.nonce === b.nonce && a.sha256 === b.sha256;
+  }
+
+  const scheduleRetry = useCallback(() => {
+    clearTimeout(retryTimerRef.current);
+    const delay = Math.max(0, lastAttemptRef.current + backoffMsRef.current - Date.now());
+    retryTimerRef.current = setTimeout(() => {
+      retryTimerRef.current = null;
+      runSaveAttemptRef.current?.();
+    }, delay);
+    backoffMsRef.current = Math.min(60000, Math.max(1000, backoffMsRef.current * 2));
+  }, []);
+
+  const runSaveAttemptRef = useRef(null);
+
+  const handleSaveOutcome = useCallback(async (result, snapshot, sentRef, seq, epoch, uid) => {
+    if (epoch !== epochRef.current) return;
+    inFlightRef.current = false;
+    inFlightPromiseRef.current = null;
+    const status = result?.status;
+    if (status === 'saved') {
+      baseVersionRef.current = snapshot.version;
+      baseRef.current = sentRef;
+      cleanSnapshotRef.current = snapshot;
+      pendingSnapshotRef.current = null;
+      lastSentRef.current = null;
+      backoffMsRef.current = 5000;
+      lastAttemptRef.current = 0;
+      if (editSeqRef.current === seq) {
+        dirtyRef.current = false;
+        unsentRef.current = false;
+      }
+      writeCleanCacheDoc();
+      setOverLimitState(null);
+      if (overlayRef.current && overlayRef.current.type === 'over-limit') setOverlayState(null);
+      if (dirtyRef.current || editSeqRef.current !== seq) scheduleSaveRef.current?.(0);
+      return;
+    }
+    if (status === 'conflict') {
+      setOverlayState({ type: 'conflict', serverVersion: result.serverVersion || 0 });
+      return;
+    }
+    if (status === 'missing') {
+      setOverlayState({ type: 'missing' });
+      return;
+    }
+    if (status === 'terminal') {
+      if (result.offline) {
+        setOfflineFlag(true);
+        lastAttemptRef.current = Date.now();
+        scheduleRetry();
+        return;
+      }
+      clearTimeout(retryTimerRef.current); retryTimerRef.current = null;
+      setOverlayState({ type: 'terminal', error: result.error || 'Sync authorization failed' });
+      return;
+    }
+    if (status === 'rekeyed') {
+      setOverlayState({ type: 'rekeyed' });
+      return;
+    }
+    // error / retryable
+    if (result?.offline) setOfflineFlag(true);
+    lastAttemptRef.current = Date.now();
+    if (editSeqRef.current !== seq) {
+      const outcome = await reconcileAfterFailedSave(uid, epoch);
+      if (outcome === 'matched-sent' || outcome === 'matched-base') {
+        backoffMsRef.current = 5000;
+        lastAttemptRef.current = 0;
+        scheduleSaveRef.current?.(0);
+        return;
+      }
+      if (outcome === 'conflict' || outcome === 'missing' || outcome === 'stale') return;
+    }
+    scheduleRetry();
+  }, [reconcileAfterFailedSave, scheduleRetry, setOfflineFlag, setOverlayState, writeCleanCacheDoc]);
+
+  const runSaveAttempt = useCallback(async () => {
+    if (syncingRef.current || inFlightRef.current) return;
+    if (!isValidSession()) return;
+    if (!canAutoSave()) return;
+    if (overlayRef.current && overlayRef.current.type === 'over-limit' && !dirtyRef.current) return;
+    const epoch = epochRef.current;
+    const uid = userIdRef.current;
+    if (!dirtyRef.current && !pendingSnapshotRef.current && !unsentRef.current) return;
+    const pendingIntent = overLimitResumeRef.current || overLimitIntentRef.current;
+    if (pendingIntent) {
+      if (!dirtyRef.current && !pendingSnapshotRef.current) return;
+      overLimitResumeRef.current = null;
+      overLimitIntentRef.current = null;
+      syncingRef.current = true;
+      try {
+        if (pendingIntent.mode === 'overwrite') await overwriteRef.current?.(pendingIntent);
+        else if (pendingIntent.mode === 'rollback') await rollbackRestoreRef.current?.(pendingIntent);
+        else if (pendingIntent.mode === 'missing') await recreateWithKeysRef.current?.(uid, pendingIntent.keysRow, pendingIntent.extraPriorRefs || null, pendingIntent);
+      } finally {
+        syncingRef.current = false;
+      }
+      return;
+    }
+    // Respect backoff window for retries of the same pending snapshot.
+    if (lastAttemptRef.current && Date.now() < lastAttemptRef.current + backoffMsRef.current && !dirtyRef.current && pendingSnapshotRef.current) return;
+    syncingRef.current = true;
+    try {
+      const existing = pendingSnapshotRef.current;
+      let snapshot;
+      let seq;
+      if (existing && !existing.overLimit && existing.editSeq === editSeqRef.current && !dirtyRef.current) {
+        // No new edits since snapshot was minted: resend the same snapshot.
+        snapshot = { version: existing.version, nonce: existing.nonce, ciphertext: existing.ciphertext };
+        seq = existing.editSeq;
+      } else if (existing && !existing.overLimit && existing.editSeq === editSeqRef.current && dirtyRef.current && existing.baseVersion === baseVersionRef.current) {
+        snapshot = { version: existing.version, nonce: existing.nonce, ciphertext: existing.ciphertext };
+        seq = existing.editSeq;
+      } else {
+        const baseV = baseVersionRef.current;
+        snapshot = await mintSnapshot(uid, baseV);
+        if (!snapshot) return;
+        seq = editSeqRef.current;
+        pendingSnapshotRef.current = { ...snapshot, editSeq: seq, baseVersion: baseV };
+      }
+      if (epoch !== epochRef.current) return;
+      if (snapshot.version !== baseVersionRef.current + 1) return;
+      if (snapshot.ciphertext.length > MAX_CIPHERTEXT_CHARS) {
+        pendingSnapshotRef.current = { ...snapshot, editSeq: seq, overLimit: true, baseVersion: baseVersionRef.current };
+        writePendingCacheDoc(snapshot);
+        if (editSeqRef.current === seq) unsentRef.current = false;
+        setOverlayState({ type: 'over-limit', stage: 'ciphertext' });
+        return;
+      }
+      const digest = await sha256Hex(snapshot.ciphertext);
+      if (epoch !== epochRef.current) return;
+      const sentRef = { version: snapshot.version, nonce: snapshot.nonce, sha256: digest };
+      // Ensure we have a durable local cache snapshot before/while sending.
+      if (!existing || existing.nonce !== snapshot.nonce || existing.ciphertext !== snapshot.ciphertext) {
+        const written = writePendingCacheDoc(snapshot);
+        if (written.ok && editSeqRef.current === seq) unsentRef.current = false;
+      }
+      lastSentRef.current = sentRef;
+      pendingSnapshotRef.current = { ...snapshot, editSeq: seq, baseVersion: baseVersionRef.current };
+      // refresh cache lastSent reference
+      if (cacheStatusRef.current === 'ok') writeCacheDoc({ ...currentCacheDoc({ pending: true, baseVersion: baseVersionRef.current, version: snapshot.version, nonce: snapshot.nonce, ciphertext: snapshot.ciphertext, lastSent: sentRef }) });
+      inFlightRef.current = true;
+      const p = saveVault(supabase, uid, baseVersionRef.current, snapshot, sentRef, sessionRef.current);
+      inFlightPromiseRef.current = p;
+      let result;
+      try {
+        result = await p;
+      } catch (e) {
+        result = { status: 'error', error: e?.message || 'Save failed', offline: true };
+      }
+      await handleSaveOutcome(result, snapshot, sentRef, seq, epoch, uid);
+    } finally {
+      syncingRef.current = false;
+    }
+  }, [canAutoSave, handleSaveOutcome, isValidSession, mintSnapshot, setOverlayState, writePendingCacheDoc, writeCacheDoc, currentCacheDoc]);
+  runSaveAttemptRef.current = runSaveAttempt;
+
+  const scheduleSave = useCallback((delay = SAVE_DEBOUNCE_MS) => {
+    if (authPhaseRef.current !== 'unlocked' || !isValidSession()) return;
+    if (!canAutoSave()) return;
+    clearTimeout(saveTimerRef.current);
+    saveTimerRef.current = setTimeout(() => {
+      saveTimerRef.current = null;
+      runSaveAttemptRef.current?.();
+    }, delay);
+  }, [canAutoSave, isValidSession]);
+  scheduleSaveRef.current = scheduleSave;
+
+  const pushProfile = useCallback(async () => {
+    if (authPhaseRef.current !== 'unlocked' || !supabase || !userIdRef.current) return;
+    if (!profileDirtyRef.current) return;
+    const epoch = epochRef.current;
+    const uid = userIdRef.current;
+    const sent = {
+      dark_mode: !!profilePrefsRef.current.dark_mode,
+      display_currency: profilePrefsRef.current.display_currency === 'USD' ? 'USD' : 'EUR',
+    };
+    const res = await updateProfileDb(supabase, uid, sent);
+    if (epoch !== epochRef.current) return;
+    if (res.ok) {
+      const cur = profilePrefsRef.current;
+      if (cur.dark_mode === sent.dark_mode && cur.display_currency === sent.display_currency) {
+        profileDirtyRef.current = false;
+        updateCacheProfile();
+      } else {
+        pushProfile();
+      }
+    } else if (res.missing) {
+      await ensureProfileRow(supabase, uid);
+      if (epoch === epochRef.current) pushProfile();
+    }
+  }, [updateCacheProfile]);
+
+  const applyProfilePrefs = useCallback((prefs) => {
+    profilePrefsRef.current = {
+      dark_mode: !!prefs.dark_mode,
+      display_currency: prefs.display_currency === 'USD' ? 'USD' : 'EUR',
+    };
+    setDark(profilePrefsRef.current.dark_mode);
+    _displayCurrency = profilePrefsRef.current.display_currency;
+    setDisplayCurrency(profilePrefsRef.current.display_currency);
+  }, []);
+
+  // ─── Persistence / sync lifecycle / boot ─────────────────────────────────
+
+  const [isSigningOut, setIsSigningOut] = useState(false);
+
+  const hydratePortfolios = useCallback((pids = [...checkedIdsRef.current], activePid = activePidRef.current) =>
+    hydrateFromVaultDoc(vaultRef.current, pids, activePid), [hydrateFromVaultDoc]);
+
+  const applyVaultDoc = useCallback((nextVault, { save = true, pids = null, activePid = null } = {}) => {
+    const res = validateVault(nextVault);
+    if (!res.ok) { setUiNotice(res.error || 'Invalid vault'); return false; }
+    vaultRef.current = res.vault;
+    const checked = pids ? [...pids] : [...checkedIdsRef.current];
+    const active = activePid || (checked.includes(activePidRef.current) ? activePidRef.current : checked[0] || null);
+    hydrateFromVaultDoc(res.vault, checked, active);
+    if (save) markDirty();
+    return true;
+  }, [hydrateFromVaultDoc, markDirty]);
+
+  const bumpPortfolio = (p, nowIso = new Date().toISOString()) => { p.updatedAt = nowIso; };
+
+  // Guest local helpers
+  const syncGuestRefsFromState = useCallback(() => {
+    guestStateRef.current = {
+      ...guestStateRef.current,
+      transactions,
+      selectedAssets,
+      hiddenAssets,
+      displayCurrency,
+      viewStates: { overviewOpen, chartsOpen, summaryOpen, statsOpen, aboutOpen },
+      colorIdx: colorIdx.current,
+    };
+  }, [transactions, selectedAssets, hiddenAssets, displayCurrency, overviewOpen, chartsOpen, summaryOpen, statsOpen, aboutOpen]);
+
+  const guestCommitDelete = useCallback((payload) => {
+    const gs = guestStateRef.current;
+    const p = payload.portfolioId || null;
+    const nextTxs = gs.transactions.filter((t) => !(t.id === payload.tx.id && (!p || t.portfolioId === p || t.portfolioId == null)));
+    const stillUsed = nextTxs.some((t) => t.ticker === payload.tx.ticker);
+    let nextAssets = gs.selectedAssets;
+    if (!stillUsed && nextAssets[payload.tx.ticker]) {
+      nextAssets = { ...nextAssets };
+      delete nextAssets[payload.tx.ticker];
+    }
+    guestStateRef.current = { ...gs, transactions: nextTxs, selectedAssets: nextAssets };
+    return guestStateRef.current;
+  }, []);
+
+  const mergeUndoIntoGuestDoc = useCallback((doc) => {
+    if (!undoPendingRef.current || !deletedTxRef.current) return doc;
+    const d = deletedTxRef.current;
+    let txs = doc.transactions;
+    if (!txs.some((t) => t.id === d.tx.id)) txs = [...txs, d.tx];
+    let sa = doc.selectedAssets;
+    if (d.removedAsset && !sa[d.tx.ticker]) sa = { ...sa, ...d.removedAsset };
+    return { ...doc, transactions: txs, selectedAssets: sa };
+  }, []);
+
+  const persistGuestFromRefs = useCallback((patch = {}, { mergeUndo = true } = {}) => {
+    const g = { ...guestStateRef.current, ...patch };
+    let doc = guestDocFromState(g.transactions, g.selectedAssets, g.hiddenAssets, g.displayCurrency, g.viewStates, g.colorIdx);
+    if (mergeUndo) doc = mergeUndoIntoGuestDoc(doc);
+    return writeGuestDocument(doc);
+  }, [mergeUndoIntoGuestDoc, writeGuestDocument]);
+
+  // Commit a pending signed-in undo delete to vaultRef (timer, second delete, reflatten, portfolio delete).
+  const commitPendingDeleteToVault = useCallback(({ save = true } = {}) => {
+    if (!undoPendingRef.current || !deletedTxRef.current) return;
+    const d = deletedTxRef.current;
+    clearTimeout(undoTimerRef.current); undoTimerRef.current = null;
+    undoPendingRef.current = false;
+    deletedTxRef.current = null;
+    setUndoPending(false); setDeletedTx(null); setUndoTimer(null);
+    if (!vaultRef.current) return;
+    const p = vaultRef.current.portfolios.find((x) => x.id === d.portfolioId);
+    if (!p) return;
+    p.transactions = p.transactions.filter((t) => t.id !== d.tx.id);
+    if (!p.transactions.some((t) => t.ticker === d.tx.ticker)) {
+      p.assets = p.assets.filter((a) => a.ticker !== d.tx.ticker);
+    }
+    bumpPortfolio(p);
+    if (save) markDirty();
+  }, [markDirty]);
+
+  const cancelPendingUndo = useCallback(() => {
+    clearTimeout(undoTimerRef.current); undoTimerRef.current = null;
+    undoPendingRef.current = false;
+    deletedTxRef.current = null;
+    setUndoPending(false); setDeletedTx(null); setUndoTimer(null);
+  }, []);
+
+  // Per-device UI prefs (signed-in)
+  const writeUiPrefsEffect = useCallback(() => {
+    if (authPhaseRef.current !== 'unlocked' || !userIdRef.current) return;
+    if (isHydratingRef.current) return;
+    const prefs = {
+      viewStates: { overviewOpen, chartsOpen, summaryOpen, statsOpen, aboutOpen },
+      activePortfolioId: portfolioId,
+      checkedPortfolioIds: [...checkedPortfolioIds],
+    };
+    uiPrefsRef.current = prefs;
+    writeUiPrefs(userIdRef.current, prefs);
+  }, [overviewOpen, chartsOpen, summaryOpen, statsOpen, aboutOpen, portfolioId, checkedPortfolioIds]);
+
+  useEffect(() => { writeUiPrefsEffect(); }, [writeUiPrefsEffect]);
+
+  // Guest persistence effect (verbatim untouched rows; merged undo doc)
+  useEffect(() => {
+    if (authPhase !== 'guest' || !guestHydratedRef.current || !guestWriteArmedRef.current || isHydratingRef.current) return;
+    if (guestStoreDamagedRef.current) return;
+    const doc = guestDocFromState(
+      transactions,
+      selectedAssets,
+      hiddenAssets,
+      displayCurrency,
+      { overviewOpen, chartsOpen, summaryOpen, statsOpen, aboutOpen },
+      colorIdx.current,
+    );
+    const merged = mergeUndoIntoGuestDoc(doc);
+    guestStateRef.current = { ...guestStateRef.current, transactions, selectedAssets, hiddenAssets, displayCurrency, viewStates: doc.viewStates, colorIdx: colorIdx.current };
+    writeGuestDocument(merged);
+  }, [transactions, selectedAssets, hiddenAssets, displayCurrency, overviewOpen, chartsOpen, summaryOpen, statsOpen, aboutOpen, undoPending, mergeUndoIntoGuestDoc, writeGuestDocument]);
+
+  // Flush local pending snapshot (Lock / visibility hidden / pagehide). Never sets lastSent.
+  const mintTeardownSnapshot = useCallback(async () => {
+    if (!isValidSession() && !(sessionRef.current.dekKey && sessionRef.current.keys && vaultRef.current)) return { ok: false };
+    const uid = userIdRef.current || userRef.current?.id;
+    const dek = sessionRef.current.dekKey;
+    if (!uid || !dek || !vaultRef.current) return { ok: false };
+    if (!sessionRef.current.keys) return { ok: false };
+    // Only an in-flight save with no pending edits: leave existing cache untouched.
+    if (!dirtyRef.current && inFlightRef.current) return { ok: true, skipped: true };
+    if (!dirtyRef.current && !pendingSnapshotRef.current) return { ok: true, skipped: true };
+    const version = baseVersionRef.current + 1;
+    try {
+      const snap = await encryptVault(vaultRef.current, dek, vaultAad(uid, version));
+      const out = { version, nonce: snap.nonce, ciphertext: snap.ciphertext };
+      if (snap.ciphertext.length <= MAX_CIPHERTEXT_CHARS) {
+        pendingSnapshotRef.current = { ...out, editSeq: editSeqRef.current, baseVersion: baseVersionRef.current };
+      } else {
+        pendingSnapshotRef.current = { ...out, editSeq: editSeqRef.current, overLimit: true, baseVersion: baseVersionRef.current };
+      }
+      const keepSent = lastSentRef.current;
+      // Keep prior lastSent unchanged; write pending cache.
+      const doc = currentCacheDoc({
+        pending: true,
+        baseVersion: baseVersionRef.current,
+        version,
+        nonce: snap.nonce,
+        ciphertext: snap.ciphertext,
+        lastSent: keepSent,
+      });
+      const written = writeCacheDoc(doc);
+      if (written.ok) { dirtyRef.current = true; unsentRef.current = false; }
+      return { ok: true, written: written.ok };
+    } catch (e) {
+      if (String(e?.message || '').includes('plaintext exceeds')) {
+        setUiNotice('Vault too large');
+        return { ok: false, overLimit: true };
+      }
+      return { ok: false, error: e?.message || 'Encryption failed' };
+    }
+  }, [currentCacheDoc, writeCacheDoc, setUiNotice]);
+
+  // ─── Boot / auth state machine ───────────────────────────────────────────
+
+  const readCachedProfilePrefs = (cache) => normalizeProfilePrefs(cache?.profile || {});
+
+  const updateClientProfile = (prefs) => {
+    clientProfileRef.current = normalizeProfilePrefs(prefs);
+  };
+
+  const applyServerOrCacheProfile = useCallback((cache, serverPrefs) => {
+    let chosen;
+    if (cache && cache.status === 'ok' && cache.cache.profileDirty) {
+      chosen = normalizeProfilePrefs(cache.cache.profile);
+      profileDirtyRef.current = true;
+    } else if (serverPrefs) {
+      chosen = normalizeProfilePrefs(serverPrefs);
+      profileDirtyRef.current = false;
+    } else if (cache && cache.status === 'ok') {
+      chosen = normalizeProfilePrefs(cache.cache.profile);
+      profileDirtyRef.current = !!cache.cache.profileDirty;
+    } else {
+      chosen = { dark_mode: false, display_currency: 'EUR' };
+      profileDirtyRef.current = false;
+    }
+    clientProfileRef.current = chosen;
+    profilePrefsRef.current = chosen;
+    applyProfilePrefs(chosen);
+  }, [applyProfilePrefs]);
+
+  const finishUnlocked = useCallback((args) => {
+    const {
+      uid, vault, keysRow, baseVersion, base, cacheClean, profileDirty = false, serverPrefs = null, cache = null, seedUiPrefs = null,
+    } = args;
+    const fr = forceResetRef.current;
+    if (fr && fr.pending) {
+      fr.pendingArgs = args;
+      setForceResetPending({
+        dek: sessionRef.current.dekKey,
+        keysRow: validateVaultKeysRow(keysRow, uid).ok ? validateVaultKeysRow(keysRow, uid).keys : keysRow,
+        args,
+      });
+      changePhase('unlock');
+      return;
+    }
+    sessionRef.current = { dekKey: sessionRef.current.dekKey, keys: keysRow };
+    const verified = validateVaultKeysRow(keysRow, uid);
+    if (verified.ok) sessionRef.current.keys = verified.keys;
+    ownedLocalKeysRef.current = Array.isArray(cache?.ownedLocalKeys) ? [...cache.ownedLocalKeys] : ownedLocalKeysRef.current;
+    const cacheInfo = cache ? (cache.status ? cache : { status: 'ok', cache }) : null;
+    applyServerOrCacheProfile(cacheInfo, serverPrefs);
+    if (profileDirty) profileDirtyRef.current = true;
+    baseVersionRef.current = baseVersion;
+    baseRef.current = base;
+    lastSentRef.current = null;
+    pendingSnapshotRef.current = null;
+    cleanSnapshotRef.current = cacheClean ? { version: base.version, nonce: base.nonce, ciphertext: cacheClean.ciphertext || '' } : null;
+    dirtyRef.current = false;
+    unsentRef.current = false;
+    inFlightRef.current = false;
+    inFlightPromiseRef.current = null;
+    backoffMsRef.current = 5000;
+    lastAttemptRef.current = 0;
+    const vps = vault.portfolios;
+    const prefs = seedUiPrefs || readUiPrefs(uid);
+    const ids = new Set(vps.map((p) => p.id));
+    let checked = (prefs.checkedPortfolioIds || []).filter((id) => ids.has(id));
+    if (checked.length === 0 && vps[0]) checked = [vps[0].id];
+    let active = prefs.activePortfolioId;
+    if (!active || !checked.includes(active)) active = checked[0] || null;
+    uiPrefsRef.current = { viewStates: prefs.viewStates, activePortfolioId: active, checkedPortfolioIds: checked };
+    applyViewStates(prefs.viewStates);
+    vaultRef.current = vault;
+    hydrateFromVaultDoc(vault, checked, active);
+    writeUiPrefs(uid, uiPrefsRef.current);
+    hydratingUserRef.current = uid;
+    isHydratingRef.current = false;
+    if (cacheClean && cacheStatusRef.current !== 'damaged' && sessionRef.current.keys) {
+      const doc = {
+        keys: sessionRef.current.keys,
+        profile: { dark_mode: !!profilePrefsRef.current.dark_mode, display_currency: profilePrefsRef.current.display_currency === 'USD' ? 'USD' : 'EUR' },
+        profileDirty: !!profileDirtyRef.current,
+        pending: false,
+        baseVersion,
+        version: baseVersion,
+        nonce: base.nonce,
+        ciphertext: cacheClean.ciphertext,
+        base,
+        lastSent: null,
+        ownedLocalKeys: Array.isArray(ownedLocalKeysRef.current) ? [...ownedLocalKeysRef.current] : [],
+      };
+      const wr = writeVaultCache(uid, doc);
+      if (wr.ok) { cacheStatusRef.current = 'ok'; cacheRef.current = doc; lastCacheSigRef.current = JSON.stringify([doc.baseVersion, doc.version, doc.nonce, doc.ciphertext, doc.base, doc.lastSent, doc.pending]); }
+    }
+    changePhase('unlocked');
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) setOfflineFlag(true); else setOfflineFlag(false);
+    setOverLimitState(null);
+    setOverlayState(null);
+  }, [applyServerOrCacheProfile, applyViewStates, changePhase, hydrateFromVaultDoc, setOfflineFlag, setOverlayState, writeUiPrefs]);
+
+  const checkLeftovers = useCallback(async (uid) => {
+    if (!supabase || !uid) return;
+    try {
+      const bs = await checkBootState(supabase, uid);
+      if (!bs.ok) return;
+      if (!bs.hasLegacyPortfolios && !(bs.legacyApiKeyCount > 0) && !bs.viewStatesNonEmpty) { setLeftoverInfo(null); return; }
+      if (!bs.hasLegacyPortfolios && (bs.legacyApiKeyCount > 0 || bs.viewStatesNonEmpty)) {
+        const res = await cleanupStaleProfile(supabase, uid);
+        if (!res.ok) setLeftoverInfo({ kind: 'stale-error', res });
+        else setLeftoverInfo(null);
+        return;
+      }
+      setLeftoverInfo({ kind: 'loading' });
+      const counted = await countLegacyRows(supabase, uid);
+      if (!counted.ok) { setLeftoverInfo({ kind: 'error', error: counted.error }); return; }
+      const lc = counted.legacyRowCounts;
+      const N = (lc.portfolios || 0) + (lc.assets || 0) + (lc.transactions || 0);
+      if (N > 0) setLeftoverInfo({ kind: 'leftover', N, stale: (bs.legacyApiKeyCount > 0 || bs.viewStatesNonEmpty) });
+      else if (bs.legacyApiKeyCount > 0 || bs.viewStatesNonEmpty) {
+        const res = await cleanupStaleProfile(supabase, uid);
+        if (!res.ok) setLeftoverInfo({ kind: 'stale-error', res });
+        else setLeftoverInfo(null);
+      } else setLeftoverInfo(null);
+    } catch { /* ignore */ }
+  }, []);
+
+  const resetForUserChange = useCallback(() => {
+    bootRunRef.current += 1;
+    resetSensitiveState();
+    setLeftoverInfo(null);
+    profileDirtyRef.current = false;
+    ownedLocalKeysRef.current = [];
+    clientProfileRef.current = { dark_mode: false, display_currency: 'EUR' };
+  }, [resetSensitiveState]);
+
+  const enterGuest = useCallback(({ involuntary, keepExistingUser = false } = {}) => {
+    if (keepExistingUser && userRef.current) {
+      // lock path keeps signed-in user
+    } else {
+      userRef.current = null;
+      setUser(null);
+      userIdRef.current = null;
+    }
+    changePhase('checking');
+    prepareUser('guest');
+    changePhase('guest');
+    setOverlayState(null);
+  }, [changePhase, prepareUser, setOverlayState]);
+
+  const bootUser = useCallback(async (u, { offlineFallback = false, blockedFallback = false } = {}) => {
+    const uid = u.id;
+    const runId = ++bootRunRef.current;
+    userIdRef.current = uid;
+    userRef.current = u;
+    resetSensitiveStateKeepUser(setUser, u);
+    profileDirtyRef.current = false;
+    ownedLocalKeysRef.current = [];
+    updateClientProfile({ dark_mode: false, display_currency: 'EUR' });
+    prepareUser('signed-in');
+    changePhase('checking');
+    setOverlayState(null);
+    setBootError(null);
+    setLeftoverInfo(null);
+
+    if (!hasCryptoSupport()) {
+      prepareUser('signed-in');
+      isHydratingRef.current = true;
+      setBootError({ type: 'unsupported' });
+      changePhase('unlock');
+      return;
+    }
+
+    const cacheRes = readVaultCache(uid);
+    setCacheStatusAndRef(cacheRes.status, cacheRes.status === 'ok' ? cacheRes.cache : null);
+    if (cacheRes.status === 'damaged') setCacheDamagedNotice(true);
+    if (blockedFallback) {
+      authFallbackBlockedRef.current = true;
+      setOfflineMode(false);
+      setOfflineFlag(false);
+      setBootError({ type: 'unreachable' });
+      changePhase('unlock');
+      return;
+    }
+    authFallbackBlockedRef.current = false;
+    if (offlineFallback || offlineRef.current || (typeof navigator !== 'undefined' && navigator.onLine === false)) {
+      setOfflineMode(true);
+      setOfflineFlag(true);
+      if (cacheRes.status === 'ok') {
+        updateClientProfile(cacheRes.cache.profile);
+        applyProfilePrefs(normalizeProfilePrefs(cacheRes.cache.profile));
+        setBootState({ vaultKeysRow: cacheRes.cache.keys, vaultsRowExists: true, offline: true });
+        changePhase('unlock');
+        return;
+      }
+      if (cacheRes.status === 'damaged') {
+        setBootError({ type: 'cache-damaged' });
+        changePhase('unlock');
+        return;
+      }
+      setBootError({ type: 'unreachable' });
+      changePhase('unlock');
+      return;
+    }
+    const profRes = await ensureProfileRow(supabase, uid);
+    if (runId !== bootRunRef.current) return;
+    if (!profRes.ok) {
+      if (profRes.offline) {
+        setOfflineMode(true); setOfflineFlag(true);
+        if (cacheRes.status === 'ok') {
+          updateClientProfile(cacheRes.cache.profile);
+          applyProfilePrefs(normalizeProfilePrefs(cacheRes.cache.profile));
+          setBootState({ vaultKeysRow: cacheRes.cache.keys, vaultsRowExists: true, offline: true });
+          changePhase('unlock');
+          return;
+        }
+        if (cacheRes.status === 'damaged') { setBootError({ type: 'cache-damaged' }); changePhase('unlock'); return; }
+        setBootError({ type: 'unreachable' });
+        changePhase('unlock');
+        return;
+      }
+      setBootError({ type: 'error', message: profRes.error || 'Could not load account' });
+      changePhase('unlock');
+      return;
+    }
+    updateClientProfile(profRes.profile);
+    setOfflineMode(false); setOfflineFlag(false);
+    const bs = await checkBootState(supabase, uid);
+    if (runId !== bootRunRef.current) return;
+    if (!bs.ok) {
+      if (bs.offline) {
+        setOfflineMode(true); setOfflineFlag(true);
+        if (cacheRes.status === 'ok') {
+          applyProfilePrefs(normalizeProfilePrefs(cacheRes.cache.profile));
+          setBootState({ vaultKeysRow: cacheRes.cache.keys, vaultsRowExists: true, offline: true });
+          changePhase('unlock');
+          return;
+        }
+        if (cacheRes.status === 'damaged') { setBootError({ type: 'cache-damaged' }); changePhase('unlock'); return; }
+        setBootError({ type: 'unreachable' });
+        changePhase('unlock');
+        return;
+      }
+      setBootError({ type: 'error', message: bs.error || 'Could not load vault state' });
+      changePhase('unlock');
+      return;
+    }
+    setBootState(bs);
+    if (bs.vaultKeysRow) {
+      const validated = validateVaultKeysRow(bs.vaultKeysRow, uid);
+      if (!validated.ok) {
+        setBootError({ type: 'vault-unavailable', message: validated.error });
+        if (cacheRes.status === 'ok') {
+          updateClientProfile(cacheRes.cache.profile);
+        }
+        changePhase('unlock');
+        return;
+      }
+      if (bs.vaultsRowExists) {
+        if (cacheRes.status === 'ok' && cacheRes.cache.profileDirty) applyProfilePrefs(normalizeProfilePrefs(cacheRes.cache.profile));
+        else applyProfilePrefs(profRes.profile);
+        changePhase('unlock');
+      } else {
+        if (cacheRes.status === 'ok') applyProfilePrefs(normalizeProfilePrefs(cacheRes.cache.profile));
+        else applyProfilePrefs(profRes.profile);
+        changePhase('incomplete-setup');
+      }
+      return;
+    }
+    if (bs.vaultsRowExists) {
+      changePhase('vault-without-keys');
+      return;
+    }
+    if (bs.hasLegacyPortfolios) {
+      updateClientProfile(profRes.profile);
+      changePhase('migration');
+      return;
+    }
+    updateClientProfile(profRes.profile);
+    changePhase('setup');
+  }, [applyProfilePrefs, changePhase, prepareUser, resetSensitiveState, setOfflineFlag, setOverlayState]);
+
+  // helper that mirrors resetSensitiveState but preserves the signed-in user object
+  function resetSensitiveStateKeepUser(_setU, u) {
+    resetSensitiveState({ keepUser: true });
+    userRef.current = u;
+    setUser(u);
+  }
+
+  // Boot effect keyed on user id
+  useEffect(() => {
+    if (!authReady) return;
+    const uid = user?.id || null;
+    if (bootedUserRef.current === uid) return;
+    bootedUserRef.current = uid;
+    if (user) {
+      const opts = pendingBootOptsRef.current && pendingBootOptsRef.current.uid === user.id
+        ? pendingBootOptsRef.current
+        : {};
+      pendingBootOptsRef.current = null;
+      bootUser(user, opts);
+    } else {
+      pendingBootOptsRef.current = null;
+      resetForUserChange();
+      enterGuest();
+    }
+  }, [authReady, user?.id, bootUser, enterGuest, resetForUserChange]);
+
+  // Initial auth resolution (not relying on onAuthStateChange alone)
+  useEffect(() => {
+    let cancelled = false;
+    const markReady = () => {
+      if (cancelled) return;
+      authReadyRef.current = true;
+      setAuthReady(true);
+    };
+    if (!supabase) {
+      bootedUserRef.current = '__none__';
+      markReady();
+      return () => { cancelled = true; };
+    }
+    const readFallback = () => {
+      let raw = null;
+      try { const k = authTokenKey(); if (k) raw = localStorage.getItem(k); } catch { /* ignore */ }
+      if (raw == null) return { raw: null, uid: null, email: null };
+      let parsed = null;
+      try { parsed = JSON.parse(raw); } catch { parsed = null; }
+      const uidRaw = parsed?.user?.id || parsed?.user_id || null;
+      const uid = typeof uidRaw === 'string' && uidRaw ? uidRaw : null;
+      return { raw, uid, email: parsed?.user?.email || null };
+    };
+    const findCacheOwner = (requireOk = false) => {
+      const uids = [];
+      try {
+        for (let i = 0; i < localStorage.length; i++) {
+          const k = localStorage.key(i);
+          const m = /^investo-vault-(.+)$/.exec(k || '');
+          if (m && m[1]) uids.push(m[1]);
+        }
+      } catch { return null; }
+      for (const uid of uids) {
+        const r = readVaultCache(uid);
+        if (r.status === 'ok') return uid;
+        if (!requireOk && r.status === 'damaged') return uid;
+      }
+      return requireOk ? null : (uids[0] || null);
+    };
+    const setResolvedUser = (u, opts = {}) => {
+      if (cancelled) return;
+      const offlineFallback = !!opts.offlineFallback;
+      const blockedFallback = !!opts.blockedFallback;
+      const curId = userRef.current?.id || null;
+      if (curId && curId === u.id) {
+        userRef.current = u;
+        setUser(u);
+        bootedUserRef.current = u.id;
+        bootUser(u, { offlineFallback, blockedFallback });
+        return;
+      }
+      pendingBootOptsRef.current = { uid: u.id, offlineFallback, blockedFallback };
+      setUser(u);
+    };
+    const resolve = async () => {
+      if (cancelled) return;
+      let rawBefore = null;
+      try { const k = authTokenKey(); if (k) rawBefore = localStorage.getItem(k); } catch { /* ignore */ }
+      let session = null;
+      let sessError = null;
+      try {
+        const res = await raceWithTimeout(supabase.auth.getSession(), 8000);
+        session = res?.data?.session || null;
+        sessError = res?.error || null;
+      } catch (e) { sessError = e; }
+      if (cancelled) return;
+      if (session?.user && typeof session.user.id === 'string' && session.user.id) {
+        setResolvedUser(normalizeUser(session.user), {});
+        markReady();
+        return;
+      }
+      if (sessError && isRetryableAuthError(sessError)) {
+        const fb = readFallback();
+        if (fb.raw != null && fb.uid) {
+          setResolvedUser(normalizeUser({ id: fb.uid, email: fb.email }), { offlineFallback: true });
+          markReady();
+          return;
+        }
+        if (fb.raw != null && !fb.uid) {
+          // Unparseable fallback without a definitive sign-out: never unlock; with a cache show unreachable.
+          const cacheUid = findCacheOwner();
+          if (cacheUid) {
+            setResolvedUser(normalizeUser({ id: cacheUid }), { blockedFallback: true });
+            markReady();
+            return;
+          }
+          setUser(null);
+          markReady();
+          return;
+        }
+        // Retryable auth failure with no stored fallback: offline-unlock a valid cache owner;
+        // otherwise show unreachable/Retry (never guest).
+        const cacheUid = findCacheOwner(true);
+        if (cacheUid) {
+          setResolvedUser(normalizeUser({ id: cacheUid }), { offlineFallback: true });
+          markReady();
+          return;
+        }
+        authFallbackBlockedRef.current = true;
+        setOfflineMode(false);
+        setOfflineFlag(false);
+        setBootError({ type: 'unreachable' });
+        changePhase('unlock');
+        return;
+      }
+      // Definitive invalid session, malformed stored session, or no session -> guest.
+      setUser(null);
+      markReady();
+    };
+    resolveAuthRef.current = resolve;
+    resolve();
+    return () => { cancelled = true; if (resolveAuthRef.current === resolve) resolveAuthRef.current = null; };
+  }, [bootUser, enterGuest, changePhase, setOfflineFlag]);
+
+  const signInWithGoogle = useCallback(async () => {
+    if (!supabase) return;
+    await supabase.auth.signInWithOAuth({ provider: 'google' });
+  }, []);
+
+  // Auth state listener — synchronous callback
+  useEffect(() => {
+    if (!supabase) return;
+    const { data: { subscription } } = supabase.auth.onAuthStateChange((event, session) => {
+      if (event === 'TOKEN_REFRESHED' || event === 'USER_UPDATED') {
+        const uid = session?.user?.id || null;
+        if (!uid || uid === (userRef.current?.id || null)) return;
+      }
+      if (event === 'SIGNED_OUT') {
+        if (voluntarySignOutRef.current) return;
+        setUser(null);
+        return;
+      }
+      if (session?.user) {
+        const u = normalizeUser(session.user);
+        if (userRef.current?.id === u.id) return;
+        setUser(u);
+      } else if (event === 'INITIAL_SESSION') {
+        // Initial resolution handled by getSession effect.
+      }
+    });
+    return () => subscription.unsubscribe();
+  }, []);
+
+  // ─── Unlock / reconciliation ─────────────────────────────────────────────
+
+  const keysWrapEqual = (a, b) => !!a && !!b &&
+    a.kdf === b.kdf && a.iterations === b.iterations && a.salt === b.salt &&
+    a.wrapped_dek === b.wrapped_dek && a.wrapped_nonce === b.wrapped_nonce &&
+    a.key_version === b.key_version;
+
+  const refreshCacheKeys = useCallback((keys) => {
+    sessionRef.current.keys = keys;
+    if (cacheStatusRef.current === 'ok' && cacheRef.current) {
+      const doc = { ...cacheRef.current, keys };
+      if (writeVaultCache(userIdRef.current, doc).ok) cacheRef.current = doc;
+    }
+  }, []);
+
+  const adoptServerVault = useCallback(async ({
+    uid, serverRow, keysRow, serverPrefs, cache, cacheProfileDirty, hydrate = true, cleanCache = true,
+  }) => {
+    let decrypted;
+    try {
+      decrypted = await decryptVault(serverRow.nonce, serverRow.ciphertext, sessionRef.current.dekKey, vaultAad(uid, serverRow.version));
+    } catch (e) {
+      setBootError({ type: 'format-corrupted', message: e?.message || 'Could not decrypt vault' });
+      return false;
+    }
+    const validated = validateVault(decrypted);
+    if (!validated.ok) {
+      setBootError({ type: 'format-corrupted', message: validated.error });
+      return false;
+    }
+    if (JSON.stringify(decrypted) !== JSON.stringify(validated.vault)) setUiNotice('Vault details normalized');
+    const serverRef = { version: serverRow.version, nonce: serverRow.nonce, sha256: await sha256Hex(serverRow.ciphertext) };
+    const cleanSnap = { version: serverRow.version, nonce: serverRow.nonce, ciphertext: serverRow.ciphertext };
+    if (cleanCache) {
+      const baseProfile = cacheProfileDirty && cache ? cache.profile : (serverPrefs || { dark_mode: false, display_currency: 'EUR' });
+      const doc = {
+        keys: keysRow,
+        profile: normalizeProfilePrefs(baseProfile),
+        profileDirty: !!cacheProfileDirty,
+        pending: false,
+        baseVersion: serverRow.version,
+        version: serverRow.version,
+        nonce: serverRow.nonce,
+        ciphertext: serverRow.ciphertext,
+        base: serverRef,
+        lastSent: null,
+        ownedLocalKeys: Array.isArray(cache?.ownedLocalKeys) ? [...cache.ownedLocalKeys] : [],
+      };
+      if (cacheStatusRef.current !== 'damaged') {
+        const wr = writeCacheDoc(doc);
+        if (wr.ok) {
+          cleanSnapshotRef.current = cleanSnap;
+        }
+      }
+    }
+    finishUnlocked({
+      uid, vault: validated.vault, keysRow, baseVersion: serverRow.version, base: serverRef,
+      cacheClean: cleanSnap, profileDirty: !!cacheProfileDirty, serverPrefs,
+      cache: cache ? { ...cache, ownedLocalKeys: cache.ownedLocalKeys || [] } : null,
+    });
+    checkLeftovers(uid);
+    return true;
+  }, [checkLeftovers, finishUnlocked, setUiNotice, writeCacheDoc]);
+
+  const handleUnlockSubmit = useCallback(async () => {
+    if (unlockBusy) return;
+    const uid = userIdRef.current || userRef.current?.id;
+    if (!uid) return;
+    setUnlockBusy(true);
+    setUnlockError(null);
+    const epoch = epochRef.current;
+    const cacheRes = readVaultCache(uid);
+    const cache = cacheRes.status === 'ok' ? cacheRes.cache : null;
+    setCacheStatusAndRef(cacheRes.status, cache);
+    const credIsRecovery = unlockMode === 'recovery';
+    const cred = credIsRecovery ? unlockRecovery : unlockPassphrase;
+    const cachedOffline = offlineMode || offlineRef.current;
+
+    const deriveAndUnwrap = async (keysRow) => {
+      if (credIsRecovery) {
+        const kek = await deriveKek(normalizeRecoveryCode(cred), keysRow.recovery_salt, keysRow.iterations, keysRow.key_version);
+        const raw = await unwrapDek(keysRow.recovery_wrapped_dek, keysRow.recovery_nonce, kek, recoveryAad(uid, keysRow.key_version));
+        try { return await importDekKey(raw); } finally { raw.fill(0); }
+      }
+      const kek = await deriveKek(cred, keysRow.salt, keysRow.iterations, keysRow.key_version);
+      const raw = await unwrapDek(keysRow.wrapped_dek, keysRow.wrapped_nonce, kek, dekAad(uid, keysRow.key_version));
+      try { return await importDekKey(raw); } finally { raw.fill(0); }
+    };
+
+    const tryCachedOfflineUnlock = async () => {
+      if (cacheRes.status === 'damaged') {
+        setBootError({ type: 'cache-damaged' });
+        setUnlockBusy(false);
+        return;
+      }
+      if (!cache) { setBootError({ type: 'unreachable' }); setUnlockBusy(false); return; }
+      if (credIsRecovery) {
+        setBootError({ type: 'unreachable' });
+        setUnlockBusy(false);
+        return;
+      }
+      const keysVal = validateVaultKeysRow(cache.keys, uid);
+      if (!keysVal.ok) { setBootError({ type: 'cache-damaged' }); setUnlockBusy(false); return; }
+      let dek = null;
+      try {
+        dek = await deriveAndUnwrap(keysVal.keys);
+      } catch (e) {
+        sessionRef.current = { dekKey: null, keys: null };
+        setUnlockError('Wrong passphrase or damaged key data');
+        setUnlockBusy(false);
+        return;
+      }
+      try {
+        if (epoch !== epochRef.current) { setUnlockBusy(false); return; }
+        const dec = await decryptVault(cache.nonce, cache.ciphertext, dek, vaultAad(uid, cache.version), { maxCiphertextChars: MAX_CACHE_CIPHERTEXT_CHARS });
+        const val = validateVault(dec);
+        if (!val.ok) throw new Error(val.error || 'Invalid cached vault');
+        if (JSON.stringify(dec) !== JSON.stringify(val.vault)) setUiNotice('Vault details normalized');
+        updateClientProfile(cache.profile);
+        const clean = { version: cache.version, nonce: cache.nonce, ciphertext: cache.ciphertext };
+        const baseArg = cache.base || null;
+        sessionRef.current = { dekKey: dek, keys: keysVal.keys };
+        finishUnlocked({
+          uid, vault: val.vault, keysRow: keysVal.keys, baseVersion: cache.baseVersion,
+          base: baseArg,
+          cacheClean: cache.pending ? null : clean,
+          profileDirty: !!cache.profileDirty,
+          serverPrefs: normalizeProfilePrefs(cache.profile), cache,
+        });
+        if (cache.pending) {
+          pendingSnapshotRef.current = { version: cache.version, nonce: cache.nonce, ciphertext: cache.ciphertext, editSeq: editSeqRef.current, baseVersion: cache.baseVersion };
+          dirtyRef.current = true;
+          lastSentRef.current = cache.lastSent || null;
+          unsentRef.current = false;
+        }
+        setOfflineFlag(true);
+        setOfflineMode(true);
+        setUnlockBusy(false);
+      } catch (e) {
+        sessionRef.current = { dekKey: null, keys: null };
+        setUnlockError('Cached copy is damaged');
+        setUnlockBusy(false);
+      }
+    };
+
+    if (cachedOffline) {
+      await tryCachedOfflineUnlock();
+      return;
+    }
+
+    // Online unlock: always re-fetch + validate current vault_keys row
+    const freshKeys = await fetchVaultKeys(supabase, uid);
+    if (epoch !== epochRef.current) { setUnlockBusy(false); return; }
+    if (!freshKeys.ok) {
+      if (freshKeys.offline) {
+        if (credIsRecovery) { setBootError({ type: 'unreachable' }); setUnlockBusy(false); return; }
+        await tryCachedOfflineUnlock();
+        return;
+      }
+      setBootError({ type: freshKeys.offline ? 'unreachable' : 'error', message: freshKeys.error || 'Could not load vault keys' });
+      setUnlockBusy(false);
+      return;
+    }
+    if (!freshKeys.row) {
+      setBootError({ type: 'missing-keys' });
+      setUnlockBusy(false);
+      return;
+    }
+    const keysVal = validateVaultKeysRow(freshKeys.row, uid);
+    if (!keysVal.ok) {
+      setBootError({ type: 'vault-unavailable', message: keysVal.error });
+      setUnlockBusy(false);
+      return;
+    }
+    if (credIsRecovery) {
+      try { normalizeRecoveryCode(cred); } catch { setUnlockError('Wrong recovery code or damaged key data'); setUnlockBusy(false); return; }
+    }
+    let dek;
+    try {
+      dek = await deriveAndUnwrap(keysVal.keys);
+    } catch (e) {
+      if (epoch !== epochRef.current) { setUnlockBusy(false); return; }
+      let again = null;
+      try { again = await fetchVaultKeys(supabase, uid); } catch { again = null; }
+      if (epoch !== epochRef.current) { setUnlockBusy(false); return; }
+      if (again && !again.ok && again.offline) {
+        setBootError({ type: 'unreachable', message: again.error || 'Could not reach sync service' });
+        setUnlockBusy(false);
+        return;
+      }
+      if (again && again.ok && !again.row) {
+        setBootError({ type: 'missing-keys' });
+        setUnlockBusy(false);
+        return;
+      }
+      if (again && again.ok && again.row) {
+        const av = validateVaultKeysRow(again.row, uid);
+        if (!av.ok) { setBootError({ type: 'vault-unavailable', message: av.error }); setUnlockBusy(false); return; }
+        if (!keysWrapEqual(av.keys, keysVal.keys)) {
+          setUnlockError(credIsRecovery ? 'Wrong recovery code or damaged key data' : 'Wrong passphrase or damaged key data');
+          setUnlockBusy(false);
+          return;
+        }
+      }
+      if (again && !again.ok) { setBootError({ type: 'error', message: again.error || 'Could not load vault keys' }); setUnlockBusy(false); return; }
+      setBootError({ type: 'unlock-failed', message: credIsRecovery ? 'Wrong recovery code or damaged key data' : 'Wrong passphrase or damaged key data', credIsRecovery });
+      setUnlockBusy(false);
+      return;
+    }
+    if (epoch !== epochRef.current) { setUnlockBusy(false); return; }
+
+    const vres = await fetchVault(supabase, uid);
+    if (epoch !== epochRef.current) { setUnlockBusy(false); return; }
+    if (!vres.ok) {
+      if (credIsRecovery) {
+        setBootError({ type: vres.offline ? 'unreachable' : 'error', message: vres.error || (vres.offline ? 'Could not reach sync service' : 'Could not load vault') });
+        setUnlockBusy(false);
+        return;
+      }
+      if (vres.offline) { await tryCachedOfflineUnlock(); return; }
+      setBootError({ type: 'error', message: vres.error || 'Could not load vault' });
+      setUnlockBusy(false);
+      return;
+    }
+
+    // Wrap-mismatch cache keys: try cache decrypt with current DEK
+    let cacheUsable = cache;
+    let cacheWrapMismatch = false;
+    let cacheDecrypted = false;
+    if (cache && !keysWrapEqual(cache.keys, keysVal.keys)) {
+      cacheWrapMismatch = true;
+      try {
+        await decryptVault(cache.nonce, cache.ciphertext, dek, vaultAad(uid, cache.version), { maxCiphertextChars: MAX_CACHE_CIPHERTEXT_CHARS });
+        cacheUsable = { ...cache, keys: keysVal.keys };
+        cacheDecrypted = true;
+      } catch {
+        cacheUsable = cache.pending ? cache : null;
+      }
+    }
+
+    if (!vres.row) {
+      if (credIsRecovery) {
+        // Recovery unlock with no server vault: no key write until a vault exists.
+        if (!cache || cacheRes.status !== 'ok') {
+          setBootError({ type: 'vault-missing' });
+          setUnlockBusy(false);
+          return;
+        }
+        let cachedVault = null;
+        try {
+          const dec = await decryptVault(cache.nonce, cache.ciphertext, dek, vaultAad(uid, cache.version), { maxCiphertextChars: MAX_CACHE_CIPHERTEXT_CHARS });
+          const val = validateVault(dec);
+          if (val.ok) cachedVault = val.vault;
+        } catch { cachedVault = null; }
+        if (!cachedVault) {
+          const ckv = validateVaultKeysRow(cache.keys, uid);
+          if (ckv.ok) setCacheDamagedNotice(true);
+          setBootError({ type: 'vault-missing', damagedCache: ckv.ok });
+          setUnlockBusy(false);
+          return;
+        }
+        const baseV = Number.isInteger(cache.baseVersion) ? cache.baseVersion : Math.max(0, (cache.version || 1) - 1);
+        const version = baseV + 1;
+        let snap;
+        try {
+          snap = await encryptVault(cachedVault, dek, vaultAad(uid, version));
+        } catch (e) {
+          if (String(e?.message || '').includes('plaintext exceeds')) setBootError({ type: 'error', message: 'Vault too large' });
+          else setBootError({ type: 'error', message: e?.message || 'Could not encrypt vault' });
+          setUnlockBusy(false);
+          return;
+        }
+        if (snap.ciphertext.length > MAX_CIPHERTEXT_CHARS) {
+          setBootError({ type: 'error', message: 'Vault too large' });
+          setUnlockBusy(false);
+          return;
+        }
+        const newRef = { version, nonce: snap.nonce, sha256: await sha256Hex(snap.ciphertext) };
+        const prior = [];
+        const pushPrior = (r) => {
+          if (r && r.version && r.nonce && r.sha256 && !refsEqualRef(r, newRef) && !prior.some((x) => refsEqualRef(x, r))) prior.push(r);
+        };
+        pushPrior(cache.lastSent);
+        pushPrior(cache.base);
+        const snapshot = { version, nonce: snap.nonce, ciphertext: snap.ciphertext };
+        const sessionCtx = { dekKey: dek, keys: keysVal.keys };
+        const insertRes = await insertVaultSnapshot(supabase, uid, baseV, snapshot, prior, sessionCtx);
+        if (epoch !== epochRef.current) { setUnlockBusy(false); return; }
+        if (insertRes.status !== 'saved') {
+          if (insertRes.status === 'conflict') setBootError({ type: 'error', message: 'Vault changed on another device. Retry.' });
+          else if (insertRes.offline) setBootError({ type: 'unreachable', message: insertRes.error || 'Could not reach sync service' });
+          else setBootError({ type: 'error', message: insertRes.error || 'Could not recreate vault' });
+          setUnlockBusy(false);
+          return;
+        }
+        const clean = { version, nonce: snapshot.nonce, ciphertext: snapshot.ciphertext };
+        const profile = normalizeProfilePrefs(clientProfileRef.current || cache.profile);
+        const cacheDoc = {
+          keys: keysVal.keys,
+          profile,
+          profileDirty: false,
+          pending: false,
+          baseVersion: version,
+          version,
+          nonce: snapshot.nonce,
+          ciphertext: snapshot.ciphertext,
+          base: newRef,
+          lastSent: null,
+          ownedLocalKeys: Array.isArray(cache.ownedLocalKeys) ? [...cache.ownedLocalKeys] : [],
+        };
+        const wres = writeVaultCache(uid, cacheDoc);
+        if (wres.ok) { cacheStatusRef.current = 'ok'; cacheRef.current = cacheDoc; }
+        sessionRef.current = { dekKey: dek, keys: keysVal.keys };
+        forceResetRef.current = { pending: true, pendingArgs: null, keysRow: keysVal.keys, uid };
+        finishUnlocked({
+          uid, vault: cachedVault, keysRow: keysVal.keys, baseVersion: version, base: newRef,
+          cacheClean: clean, profileDirty: false, serverPrefs: profile, cache: cacheDoc,
+        });
+        setUnlockBusy(false);
+        return;
+      }
+      // passphrase unlock, missing cloud vault
+      if (cacheUsable) {
+        let decrypted = null;
+        try {
+          decrypted = await decryptVault(cacheUsable.nonce, cacheUsable.ciphertext, dek, vaultAad(uid, cacheUsable.version), { maxCiphertextChars: MAX_CACHE_CIPHERTEXT_CHARS });
+        } catch { decrypted = null; }
+        if (decrypted) {
+          const val = validateVault(decrypted);
+          if (val.ok) {
+            sessionRef.current = { dekKey: dek, keys: keysVal.keys };
+            const cleanSnap = { version: cacheUsable.version, nonce: cacheUsable.nonce, ciphertext: cacheUsable.ciphertext };
+            finishUnlocked({
+              uid, vault: val.vault, keysRow: keysVal.keys, baseVersion: cacheUsable.baseVersion, base: cacheUsable.base,
+              cacheClean: cacheUsable.pending ? null : cleanSnap,
+              profileDirty: !!cacheUsable.profileDirty, serverPrefs: normalizeProfilePrefs(cacheUsable.profile), cache: cacheUsable,
+            });
+            if (cacheUsable.pending) {
+              pendingSnapshotRef.current = { version: cacheUsable.version, nonce: cacheUsable.nonce, ciphertext: cacheUsable.ciphertext, editSeq: editSeqRef.current, baseVersion: cacheUsable.baseVersion };
+              lastSentRef.current = cacheUsable.lastSent || null;
+              dirtyRef.current = true;
+            }
+            setOverlayState({ type: 'missing' });
+            setUnlockBusy(false);
+            return;
+          }
+        }
+        setBootError({ type: 'vault-missing', damagedCache: true });
+        setUnlockBusy(false);
+        return;
+      }
+      // Unusable cached snapshot for Recreate: keep cache untouched, offer credential download or damaged notice.
+      if (cache && cacheRes.status === 'ok') {
+        setBootError({ type: 'vault-missing', damagedCache: true });
+        setUnlockBusy(false);
+        return;
+      }
+      if (cacheRes.status === 'damaged') {
+        setBootError({ type: 'vault-missing', damagedCache: true });
+        setUnlockBusy(false);
+        return;
+      }
+      sessionRef.current = { dekKey: dek, keys: keysVal.keys };
+      finishUnlocked({
+        uid, vault: { schema: 1, portfolios: [] }, keysRow: keysVal.keys, baseVersion: 0, base: null,
+        cacheClean: null, profileDirty: false, serverPrefs: normalizeProfilePrefs(clientProfileRef.current), cache: null,
+      });
+      vaultRef.current = null;
+      setOverlayState({ type: 'missing', noCache: true });
+      setUnlockBusy(false);
+      return;
+    }
+
+    // server row present: decrypt + validate
+    let serverDecrypted;
+    try {
+      serverDecrypted = await decryptVault(vres.row.nonce, vres.row.ciphertext, dek, vaultAad(uid, vres.row.version));
+    } catch (e) {
+      if (epoch !== epochRef.current) { setUnlockBusy(false); return; }
+      setBootError({ type: 'format-corrupted', message: e?.message || 'The stored vault could not be decrypted.' });
+      setUnlockBusy(false);
+      return;
+    }
+    const serverVal = validateVault(serverDecrypted);
+    if (!serverVal.ok) {
+      setBootError({ type: 'format-corrupted', message: serverVal.error });
+      setUnlockBusy(false);
+      return;
+    }
+    if (JSON.stringify(serverDecrypted) !== JSON.stringify(serverVal.vault)) setUiNotice('Vault details normalized');
+    const serverRef = { version: vres.row.version, nonce: vres.row.nonce, sha256: await sha256Hex(vres.row.ciphertext) };
+    const serverRow = vres.row;
+    const serverPrefs = normalizeProfilePrefs(clientProfileRef.current);
+    const cleanServerSnap = { version: serverRow.version, nonce: serverRow.nonce, ciphertext: serverRow.ciphertext };
+
+    if (credIsRecovery) {
+      // Vault exists and decrypts: proceed to forced reset without writing keys/cache yet.
+      sessionRef.current = { dekKey: dek, keys: keysVal.keys };
+      forceResetRef.current = { pending: true, pendingArgs: null, keysRow: keysVal.keys, uid };
+      finishUnlocked({
+        uid, vault: serverVal.vault, keysRow: keysVal.keys, baseVersion: serverRow.version,
+        base: serverRef, cacheClean: cleanServerSnap,
+        profileDirty: !!(cacheUsable && cacheUsable.profileDirty),
+        serverPrefs, cache: cacheUsable,
+      });
+      setUnlockBusy(false);
+      return;
+    }
+
+    sessionRef.current = { dekKey: dek, keys: keysVal.keys };
+    if (!cache || !cacheWrapMismatch || cacheDecrypted) refreshCacheKeys(keysVal.keys);
+
+    const adoptServer = async ({ profileDirty = false } = {}) => {
+      finishUnlocked({
+        uid, vault: serverVal.vault, keysRow: keysVal.keys, baseVersion: serverRow.version,
+        base: serverRef, cacheClean: cleanServerSnap, profileDirty,
+        serverPrefs: profileDirty && cacheUsable ? normalizeProfilePrefs(cacheUsable.profile) : serverPrefs,
+        cache: cacheUsable,
+      });
+      checkLeftovers(uid);
+    };
+
+    if (cacheRes.status === 'damaged') {
+      setCacheStatusAndRef('damaged', null);
+      finishUnlocked({
+        uid, vault: serverVal.vault, keysRow: keysVal.keys, baseVersion: serverRow.version,
+        base: serverRef, cacheClean: cleanServerSnap,
+        profileDirty: false, serverPrefs, cache: null,
+      });
+      setOverlayState({ type: 'cache-damaged' });
+      setUnlockBusy(false);
+      return;
+    }
+    if (cacheWrapMismatch && cache && cache.pending && !cacheDecrypted) {
+      finishUnlocked({
+        uid, vault: serverVal.vault, keysRow: keysVal.keys, baseVersion: serverRow.version, base: serverRef,
+        cacheClean: null, profileDirty: !!cache.profileDirty, serverPrefs, cache,
+      });
+      setOverlayState({ type: 'cache-mismatch', stage: 'pending', cache });
+      setUnlockBusy(false);
+      return;
+    }
+    if (!cacheUsable) {
+      await adoptServer();
+      setUnlockBusy(false);
+      return;
+    }
+    const c = cacheUsable;
+    const pending = !!c.pending;
+    const decryptCacheVault = async (cObj) => {
+      try {
+        const d = await decryptVault(cObj.nonce, cObj.ciphertext, dek, vaultAad(uid, cObj.version), { maxCiphertextChars: MAX_CACHE_CIPHERTEXT_CHARS });
+        const v = validateVault(d);
+        return v.ok ? v.vault : null;
+      } catch { return null; }
+    };
+    const cachedRef = c.base || null;
+    const matchesBase = !!cachedRef && cachedRef.version === serverRow.version && cachedRef.nonce === serverRow.nonce && cachedRef.sha256 === serverRef.sha256;
+    const matchesCachePending = pending && c.version === serverRow.version && c.nonce === serverRow.nonce && (await sha256Hex(c.ciphertext)) === serverRef.sha256;
+    const matchesLastSent = pending && c.lastSent && c.lastSent.version === serverRow.version && c.lastSent.nonce === serverRow.nonce && c.lastSent.sha256 === serverRef.sha256;
+
+    if (!pending) {
+      if (serverRow.version === c.baseVersion && matchesBase) {
+        await adoptServer({ profileDirty: !!c.profileDirty });
+        setUnlockBusy(false);
+        return;
+      }
+      if (serverRow.version === c.baseVersion && !matchesBase) {
+        const localVault = await decryptCacheVault(c);
+        finishUnlocked({
+          uid, vault: localVault || serverVal.vault, keysRow: keysVal.keys, baseVersion: serverRow.version, base: serverRef,
+          cacheClean: null, profileDirty: !!c.profileDirty, serverPrefs, cache: c,
+        });
+        setOverlayState({ type: 'conflict', serverVersion: serverRow.version, error: localVault ? undefined : 'The local cached copy could not be decrypted.' });
+        setUnlockBusy(false);
+        return;
+      }
+      if (serverRow.version > c.baseVersion) {
+        await adoptServer({ profileDirty: !!c.profileDirty });
+        setUnlockBusy(false);
+        return;
+      }
+      if (serverRow.version < c.baseVersion) {
+        finishUnlocked({
+          uid, vault: serverVal.vault, keysRow: keysVal.keys, baseVersion: serverRow.version, base: serverRef,
+          cacheClean: null, profileDirty: !!c.profileDirty, serverPrefs, cache: c,
+        });
+        setOverlayState({ type: 'rollback', serverVersion: serverRow.version, cache: c });
+        setUnlockBusy(false);
+        return;
+      }
+      await adoptServer({ profileDirty: !!c.profileDirty });
+      setUnlockBusy(false);
+      return;
+    }
+
+    // pending cache
+    if (serverRow.version === c.baseVersion) {
+      const pendingVault = await decryptCacheVault(c);
+      if (!matchesBase) {
+        finishUnlocked({
+          uid, vault: pendingVault || serverVal.vault, keysRow: keysVal.keys, baseVersion: serverRow.version, base: serverRef,
+          cacheClean: null, profileDirty: !!c.profileDirty, serverPrefs, cache: c,
+        });
+        if (!pendingVault) setOverlayState({ type: 'cache-mismatch', stage: 'pending', cache: c });
+        else setOverlayState({ type: 'conflict', serverVersion: serverRow.version });
+        setUnlockBusy(false);
+        return;
+      }
+      if (!pendingVault) {
+        finishUnlocked({
+          uid, vault: serverVal.vault, keysRow: keysVal.keys, baseVersion: serverRow.version, base: serverRef,
+          cacheClean: null, profileDirty: !!c.profileDirty, serverPrefs, cache: c,
+        });
+        setOverlayState({ type: 'cache-mismatch', stage: 'pending', cache: c });
+        setUnlockBusy(false);
+        return;
+      }
+      finishUnlocked({
+        uid, vault: pendingVault, keysRow: keysVal.keys, baseVersion: c.baseVersion, base: serverRef,
+        cacheClean: null, profileDirty: !!c.profileDirty, serverPrefs, cache: c,
+      });
+      pendingSnapshotRef.current = { version: c.version, nonce: c.nonce, ciphertext: c.ciphertext, editSeq: editSeqRef.current, baseVersion: c.baseVersion };
+      lastSentRef.current = c.lastSent || null;
+      dirtyRef.current = true;
+      unsentRef.current = false;
+      if (c.ciphertext.length > MAX_CIPHERTEXT_CHARS) {
+        setOverlayState({ type: 'over-limit', stage: 'ciphertext' });
+      } else {
+        scheduleSaveRef.current?.(0);
+      }
+      setUnlockBusy(false);
+      return;
+    }
+    if (serverRow.version === c.version) {
+      if (matchesCachePending) {
+        finishUnlocked({
+          uid, vault: serverVal.vault, keysRow: keysVal.keys, baseVersion: c.version, base: serverRef,
+          cacheClean: cleanServerSnap, profileDirty: !!c.profileDirty, serverPrefs, cache: c,
+        });
+        setUnlockBusy(false);
+        return;
+      }
+      if (matchesLastSent) {
+        // Last sent snapshot landed on server; cached pending snapshot holds newer edits.
+        const pendingVault = await decryptCacheVault(c);
+        if (pendingVault) {
+          finishUnlocked({
+            uid, vault: pendingVault, keysRow: keysVal.keys, baseVersion: serverRow.version, base: serverRef,
+            cacheClean: null, profileDirty: !!c.profileDirty, serverPrefs, cache: c,
+          });
+          dirtyRef.current = true;
+          pendingSnapshotRef.current = null;
+          lastSentRef.current = null;
+          unsentRef.current = false;
+          scheduleSaveRef.current?.(0);
+        } else {
+          finishUnlocked({
+            uid, vault: serverVal.vault, keysRow: keysVal.keys, baseVersion: serverRow.version, base: serverRef,
+            cacheClean: null, profileDirty: !!c.profileDirty, serverPrefs, cache: c,
+          });
+          setOverlayState({ type: 'cache-mismatch', stage: 'pending', cache: c });
+        }
+        setUnlockBusy(false);
+        return;
+      }
+      {
+        const pendingVault = await decryptCacheVault(c);
+        finishUnlocked({
+          uid, vault: pendingVault || serverVal.vault, keysRow: keysVal.keys, baseVersion: serverRow.version, base: serverRef,
+          cacheClean: null, profileDirty: !!c.profileDirty, serverPrefs, cache: c,
+        });
+        if (!pendingVault) setOverlayState({ type: 'cache-mismatch', stage: 'pending', cache: c });
+        else setOverlayState({ type: 'conflict', serverVersion: serverRow.version });
+      }
+      setUnlockBusy(false);
+      return;
+    }
+    {
+      const pendingVault = await decryptCacheVault(c);
+      finishUnlocked({
+        uid, vault: pendingVault || serverVal.vault, keysRow: keysVal.keys, baseVersion: serverRow.version, base: serverRef,
+        cacheClean: null, profileDirty: !!c.profileDirty, serverPrefs, cache: c,
+      });
+      if (!pendingVault) setOverlayState({ type: 'cache-mismatch', stage: 'pending', cache: c });
+      else setOverlayState({ type: 'conflict', serverVersion: serverRow.version });
+    }
+    setUnlockBusy(false);
+  }, [unlockBusy, unlockMode, unlockRecovery, unlockPassphrase, offlineMode, checkLeftovers, finishUnlocked, refreshCacheKeys, setOfflineFlag, setOverlayState, setUiNotice, changePhase]);
+
+  // ─── Sign out / lock ─────────────────────────────────────────────────────
+
+  const signOut = useCallback(async () => {
+    if (!supabase) return;
+    voluntarySignOutRef.current = true;
+    setIsSigningOut(true);
+    const uid = userIdRef.current || userRef.current?.id;
+    let flushOk = true;
+    try {
+      if (inFlightRef.current && inFlightPromiseRef.current) {
+        let r;
+        try { r = await raceWithTimeout(inFlightPromiseRef.current, 10000); }
+        catch (e) { r = { status: 'error', error: e?.message }; }
+        flushOk = r?.status === 'saved';
+      } else if (dirtyRef.current || pendingSnapshotRef.current || unsentRef.current) {
+        if (canAutoSave() && isValidSession()) {
+          lastAttemptRef.current = 0;
+          const attempt = runSaveAttemptRef.current?.();
+          try { await raceWithTimeout(Promise.resolve(attempt), 10000); } catch { /* timeout/error */ }
+          flushOk = !dirtyRef.current && !pendingSnapshotRef.current && !inFlightRef.current;
+        } else flushOk = false;
+      }
+    } catch { flushOk = false; }
+    if (!flushOk && (dirtyRef.current || pendingSnapshotRef.current || unsentRef.current)) {
+      const proceed = window.confirm('Unsaved changes could not be saved. Sign out anyway?');
+      if (!proceed) { voluntarySignOutRef.current = false; setIsSigningOut(false); return; }
+    }
+    let signOutFailed = false;
+    try {
+      const res = await raceWithTimeout(supabase.auth.signOut({ scope: 'local' }), 5000);
+      if (res && res.error) signOutFailed = true;
+    } catch { signOutFailed = true; }
+    let tok = null;
+    try { const k = authTokenKey(); if (k) tok = localStorage.getItem(k); } catch { /* ignore */ }
+    if (tok !== null) signOutFailed = true;
+    if (signOutFailed) {
+      try { supabase.auth.stopAutoRefresh(); } catch { /* ignore */ }
+      try { for (const k of authStorageKeys()) localStorage.removeItem(k); } catch { /* ignore */ }
+    }
+    // Clear only current user's cache + ui prefs after outcome is known.
+    if (uid) {
+      try { clearVaultCache(uid); } catch { /* ignore */ }
+      try { localStorage.removeItem(`investo-ui-${uid}`); } catch { /* ignore */ }
+    }
+    if (signOutFailed) {
+      voluntarySignOutRef.current = false;
+      setIsSigningOut(false);
+      window.location.reload();
+      return;
+    }
+    voluntarySignOutRef.current = false;
+    setIsSigningOut(false);
+    bootedUserRef.current = null;
+    resetForUserChange();
+    enterGuest();
+  }, [canAutoSave, enterGuest, isValidSession, resetForUserChange]);
+
+  const lockVault = useCallback(async () => {
+    // First mint+write teardown cache snapshot in current epoch
+    if (dirtyRef.current || pendingSnapshotRef.current) {
+      const teardown = await mintTeardownSnapshot();
+      if (!teardown.ok || teardown.written === false) {
+        const discard = window.confirm('Could not save a local backup. Discard unsaved edits and lock?');
+        if (!discard) return;
+      }
+    }
+    const keepUserObj = userRef.current;
+    resetSensitiveState({ keepUser: true, keepPrefs: true });
+    userRef.current = keepUserObj;
+    setUser(keepUserObj);
+    // reload profile prefs from cache for unlock screen
+    const cache = readVaultCache(userIdRef.current || keepUserObj?.id);
+    if (cache.status === 'ok') {
+      applyProfilePrefs(normalizeProfilePrefs(cache.cache.profile));
+      setCacheStatusAndRef('ok', cache.cache);
+    } else if (cache.status === 'damaged') {
+      setCacheStatusAndRef('damaged', null);
+      setCacheDamagedNotice(true);
+    }
+    setUnlockPassphrase(''); setUnlockRecovery(''); setUnlockError(null);
+    changePhase('unlock');
+  }, [applyProfilePrefs, changePhase, mintTeardownSnapshot, resetSensitiveState]);
+
+  // ─── Retry / conflict / missing / rollback handlers ─────────────────────
+
+  const handleTerminalRetry = useCallback(async () => {
+    if (!isValidSession()) return;
+    const ov = overlayRef.current;
+    const uid = userIdRef.current;
+    if (!uid) return;
+    if (ov && ov.type === 'error' && ov.retryMissingInsert) {
+      setOverlayState(null);
+      await recreateWithKeysRef.current?.(uid, ov.retryMissingInsert.keysRow);
+      return;
+    }
+    if (!ov || ov.type !== 'terminal') {
+      backoffMsRef.current = 5000;
+      lastAttemptRef.current = 0;
+      setOverlayState(null);
+      if (!pendingSnapshotRef.current && !dirtyRef.current) {
+        const cache = readVaultCache(uid);
+        if (cache.status === 'ok' && cache.cache.pending) {
+          pendingSnapshotRef.current = { version: cache.cache.version, nonce: cache.cache.nonce, ciphertext: cache.cache.ciphertext, editSeq: editSeqRef.current, baseVersion: cache.cache.baseVersion };
+          lastSentRef.current = cache.cache.lastSent;
+          dirtyRef.current = true;
+        }
+      }
+      scheduleSaveRef.current?.(0);
+      return;
+    }
+    if (syncingRef.current || inFlightRef.current) return;
+    clearTimeout(retryTimerRef.current); retryTimerRef.current = null;
+    const epoch = epochRef.current;
+    const baseV = baseVersionRef.current;
+    syncingRef.current = true;
+    try {
+      let snapshot;
+      let seq;
+      if (dirtyRef.current) {
+        const minted = await mintSnapshot(uid, baseV);
+        if (epoch !== epochRef.current) return;
+        if (!minted) return;
+        snapshot = { version: minted.version, nonce: minted.nonce, ciphertext: minted.ciphertext };
+        seq = editSeqRef.current;
+        pendingSnapshotRef.current = { ...snapshot, editSeq: seq, baseVersion: baseV };
+      } else {
+        let existing = pendingSnapshotRef.current;
+        if (!existing) {
+          const cacheRes = readVaultCache(uid);
+          if (cacheRes.status === 'ok' && cacheRes.cache.pending) {
+            existing = { version: cacheRes.cache.version, nonce: cacheRes.cache.nonce, ciphertext: cacheRes.cache.ciphertext, editSeq: editSeqRef.current, baseVersion: cacheRes.cache.baseVersion };
+            lastSentRef.current = cacheRes.cache.lastSent || null;
+          }
+        }
+        if (!existing || existing.version !== baseV + 1) {
+          setOverlayState(null);
+          scheduleSaveRef.current?.(0);
+          return;
+        }
+        snapshot = { version: existing.version, nonce: existing.nonce, ciphertext: existing.ciphertext };
+        seq = existing.editSeq ?? editSeqRef.current;
+        pendingSnapshotRef.current = { ...snapshot, editSeq: seq, baseVersion: baseV };
+      }
+      if (snapshot.ciphertext.length > MAX_CIPHERTEXT_CHARS) {
+        pendingSnapshotRef.current = { ...snapshot, editSeq: seq, overLimit: true, baseVersion: baseV };
+        writePendingCacheDoc(snapshot);
+        if (editSeqRef.current === seq) unsentRef.current = false;
+        setOverlayState({ type: 'over-limit', stage: 'ciphertext' });
+        return;
+      }
+      const digest = await sha256Hex(snapshot.ciphertext);
+      if (epoch !== epochRef.current) return;
+      const sentRef = { version: snapshot.version, nonce: snapshot.nonce, sha256: digest };
+      lastSentRef.current = sentRef;
+      pendingSnapshotRef.current = { ...snapshot, editSeq: seq, baseVersion: baseV };
+      writePendingCacheDoc(snapshot, { baseVersion: baseV, base: baseRef.current, lastSent: sentRef });
+      inFlightRef.current = true;
+      const p = saveVault(supabase, uid, baseV, snapshot, sentRef, sessionRef.current);
+      inFlightPromiseRef.current = p;
+      let result;
+      try {
+        result = await p;
+      } catch (e) {
+        result = { status: 'error', error: e?.message || 'Save failed', offline: true };
+      }
+      if (epoch !== epochRef.current) return;
+      inFlightRef.current = false;
+      inFlightPromiseRef.current = null;
+      if (result.status === 'saved') {
+        baseVersionRef.current = snapshot.version;
+        baseRef.current = sentRef;
+        cleanSnapshotRef.current = snapshot;
+        pendingSnapshotRef.current = null;
+        lastSentRef.current = null;
+        backoffMsRef.current = 5000;
+        lastAttemptRef.current = 0;
+        if (editSeqRef.current === seq) {
+          dirtyRef.current = false;
+          unsentRef.current = false;
+        }
+        writeCleanCacheDoc();
+        setOverLimitState(null);
+        setOverlayState(null);
+        if (dirtyRef.current || editSeqRef.current !== seq) scheduleSaveRef.current?.(0);
+      } else if (result.status === 'conflict') {
+        setOverlayState({ type: 'conflict', serverVersion: result.serverVersion || 0 });
+      } else if (result.status === 'missing') {
+        setOverlayState({ type: 'missing' });
+      } else if (result.status === 'rekeyed') {
+        setOverlayState({ type: 'rekeyed' });
+      } else if (result.status === 'terminal') {
+        setOverlayState({ type: 'terminal', error: result.error || 'Sync authorization failed' });
+      } else {
+        if (result.offline) setOfflineFlag(true);
+        setOverlayState({ type: 'terminal', error: result.error || 'Sync failed. Retry manually or sign out.' });
+      }
+    } finally {
+      syncingRef.current = false;
+    }
+  }, [isValidSession, mintSnapshot, setOfflineFlag, setOverlayState, writeCleanCacheDoc, writePendingCacheDoc]);
+
+  const handleOverwriteServer = useCallback(async (intentArg = null) => {
+    const uid = userIdRef.current;
+    const ov = overlayRef.current;
+    const serverVersion = intentArg?.serverVersion ?? ov?.serverVersion;
+    if (!uid || !vaultRef.current || !sessionRef.current.dekKey || serverVersion == null) return;
+    // Stale-DEK guard
+    const [kv, vr] = await Promise.all([fetchVaultKeys(supabase, uid), fetchVault(supabase, uid)]);
+    if (!kv.ok || !vr.ok) { setOverlayState({ type: 'conflict', serverVersion, error: kv.error || vr.error || 'Could not verify server vault' }); return; }
+    if (!kv.row) { setOverlayState({ type: 'missing-keys' }); return; }
+    if (!vr.row) { setOverlayState({ type: 'missing' }); return; }
+    const kVal = validateVaultKeysRow(kv.row, uid);
+    if (!kVal.ok) { setOverlayState({ type: 'rekeyed' }); return; }
+    try {
+      const dec = await decryptVault(vr.row.nonce, vr.row.ciphertext, sessionRef.current.dekKey, vaultAad(uid, vr.row.version));
+      const val = validateVault(dec);
+      if (!val.ok) throw new Error('invalid');
+      refreshCacheKeys(kVal.keys);
+    } catch { setOverlayState({ type: 'rekeyed' }); return; }
+    if (vr.row.version !== serverVersion) { setOverlayState({ type: 'conflict', serverVersion: vr.row.version }); return; }
+    const targetVersion = serverVersion + 1;
+    const serverRef = { version: vr.row.version, nonce: vr.row.nonce, sha256: await sha256Hex(vr.row.ciphertext) };
+    const markOverLimit = (stage) => {
+      const intent = { mode: 'overwrite', serverVersion };
+      overLimitIntentRef.current = intent;
+      dirtyRef.current = true;
+      setOverlayState({ type: 'over-limit', stage, intent });
+    };
+    let snap;
+    try {
+      snap = await encryptVault(vaultRef.current, sessionRef.current.dekKey, vaultAad(uid, targetVersion));
+    } catch (e) {
+      if (String(e?.message || '').includes('plaintext exceeds')) markOverLimit('plaintext');
+      else setOverlayState({ type: 'conflict', serverVersion, error: e?.message });
+      return;
+    }
+    if (snap.ciphertext.length > MAX_CIPHERTEXT_CHARS) {
+      pendingSnapshotRef.current = { version: targetVersion, nonce: snap.nonce, ciphertext: snap.ciphertext, editSeq: editSeqRef.current, baseVersion: serverVersion, overLimit: true };
+      writePendingCacheDoc({ version: targetVersion, nonce: snap.nonce, ciphertext: snap.ciphertext }, { baseVersion: serverVersion, base: serverRef, lastSent: null });
+      markOverLimit('ciphertext');
+      return;
+    }
+    const ref = { version: targetVersion, nonce: snap.nonce, sha256: await sha256Hex(snap.ciphertext) };
+    const snapshot = { version: targetVersion, nonce: snap.nonce, ciphertext: snap.ciphertext };
+    pendingSnapshotRef.current = { ...snapshot, editSeq: editSeqRef.current, baseVersion: serverVersion };
+    lastSentRef.current = ref;
+    writePendingCacheDoc(snapshot, { baseVersion: serverVersion, base: serverRef, lastSent: ref });
+    const res = await saveVault(supabase, uid, serverVersion, snapshot, ref, sessionRef.current);
+    if (res.status === 'saved') {
+      baseVersionRef.current = targetVersion;
+      baseRef.current = ref;
+      lastSentRef.current = null;
+      dirtyRef.current = false;
+      unsentRef.current = false;
+      pendingSnapshotRef.current = null;
+      overLimitIntentRef.current = null;
+      overLimitResumeRef.current = null;
+      cleanSnapshotRef.current = snapshot;
+      writeCleanCacheDoc();
+      setOverLimitState(null);
+      setOverlayState(null);
+    } else if (res.status === 'conflict') setOverlayState({ type: 'conflict', serverVersion: res.serverVersion || targetVersion });
+    else if (res.status === 'missing') setOverlayState({ type: 'missing' });
+    else if (res.status === 'terminal') setOverlayState({ type: 'terminal', error: res.error });
+    else if (res.status === 'rekeyed') setOverlayState({ type: 'rekeyed' });
+    else setOverlayState({ type: 'conflict', serverVersion, error: res.error || 'Save failed' });
+  }, [refreshCacheKeys, setOverlayState, writeCleanCacheDoc, writePendingCacheDoc]);
+  overwriteRef.current = handleOverwriteServer;
+
+  const handleReloadLatest = useCallback(async () => {
+    const uid = userIdRef.current;
+    if (!uid || !sessionRef.current.dekKey) return;
+    const newEpoch = epochRef.current + 1;
+    epochRef.current = newEpoch;
+    clearSyncTimers();
+    cancelPendingUndo();
+    const prevOv = overlayRef.current;
+    const failOnSameModal = (msg) => {
+      if (prevOv && ['conflict', 'rollback', 'rekeyed', 'cache-mismatch'].includes(prevOv.type)) {
+        setOverlayState({ ...prevOv, error: msg });
+      } else {
+        setOverlayState({ type: 'format-corrupted', message: msg, reloadable: true });
+      }
+    };
+    const vres = await fetchVault(supabase, uid);
+    if (epochRef.current !== newEpoch) return;
+    if (!vres.ok) { failOnSameModal(vres.offline ? 'Could not reach sync service. Retry.' : (vres.error || 'Could not reload')); return; }
+    if (!vres.row) { setOverlayState({ type: 'missing' }); return; }
+    let dec;
+    try {
+      dec = await decryptVault(vres.row.nonce, vres.row.ciphertext, sessionRef.current.dekKey, vaultAad(uid, vres.row.version));
+    } catch (e) {
+      setOverlayState({ type: 'format-corrupted', message: e?.message || 'The stored vault could not be decrypted.', reloadable: true });
+      return;
+    }
+    const val = validateVault(dec);
+    if (!val.ok) { setOverlayState({ type: 'format-corrupted', message: val.error, reloadable: true }); return; }
+    const ref = { version: vres.row.version, nonce: vres.row.nonce, sha256: await sha256Hex(vres.row.ciphertext) };
+    baseVersionRef.current = vres.row.version;
+    baseRef.current = ref;
+    lastSentRef.current = null;
+    pendingSnapshotRef.current = null;
+    dirtyRef.current = false;
+    unsentRef.current = false;
+    overLimitIntentRef.current = null;
+    overLimitResumeRef.current = null;
+    inFlightRef.current = false;
+    inFlightPromiseRef.current = null;
+    backoffMsRef.current = 5000;
+    const cleanSnap = { version: vres.row.version, nonce: vres.row.nonce, ciphertext: vres.row.ciphertext };
+    cleanSnapshotRef.current = cleanSnap;
+    vaultRef.current = val.vault;
+    const checked = [...checkedIdsRef.current].filter((id) => val.vault.portfolios.some((p) => p.id === id));
+    if (checked.length === 0 && val.vault.portfolios[0]) checked.push(val.vault.portfolios[0].id);
+    const active = checked.includes(activePidRef.current) ? activePidRef.current : checked[0];
+    hydrateFromVaultDoc(val.vault, checked, active);
+    setOverlayState(null);
+    writeCleanCacheDoc();
+  }, [cancelPendingUndo, clearSyncTimers, hydrateFromVaultDoc, setOverlayState, writeCleanCacheDoc]);
+
+  // Missing recreate
+  const handleMissingRecreate = useCallback(async () => {
+    const uid = userIdRef.current;
+    if (!uid || !vaultRef.current || !sessionRef.current.dekKey) return;
+    const kv = await fetchVaultKeys(supabase, uid);
+    if (!kv.ok) { setOverlayState({ type: 'missing', error: kv.error || (kv.offline ? 'Could not reach sync service' : 'Could not verify vault keys') }); return; }
+    if (!kv.row) { setOverlayState({ type: 'missing-keys' }); return; }
+    const kVal = validateVaultKeysRow(kv.row, uid);
+    if (!kVal.ok) { setOverlayState({ type: 'vault-unavailable', error: kVal.error }); return; }
+    if (keysWrapEqual(kVal.keys, sessionRef.current.keys)) {
+      await recreateWithKeysRef.current?.(uid, kVal.keys);
+      return;
+    }
+    // Wrap fields differ: proof of same DEK is decrypting/validating the server vault row.
+    const vr = await fetchVault(supabase, uid);
+    if (!vr.ok) { setOverlayState({ type: 'missing', error: vr.error || (vr.offline ? 'Could not reach sync service' : 'Could not verify server vault') }); return; }
+    if (!vr.row) {
+      setCredModal({ mode: 'recreate-cred', keysRow: kVal.keys });
+      return;
+    }
+    try {
+      const dec = await decryptVault(vr.row.nonce, vr.row.ciphertext, sessionRef.current.dekKey, vaultAad(uid, vr.row.version));
+      const val = validateVault(dec);
+      if (!val.ok) throw new Error('invalid');
+    } catch {
+      setOverlayState({ type: 'rekeyed' });
+      return;
+    }
+    sessionRef.current.keys = kVal.keys;
+    refreshCacheKeys(kVal.keys);
+    await recreateWithKeysRef.current?.(uid, kVal.keys);
+  }, [refreshCacheKeys, setOverlayState]);
+
+  const recreateWithKeys = useCallback(async (uid, keysRow, extraPriorRefs = null, intentArg = null) => {
+    const baseV = baseVersionRef.current;
+    const version = baseV + 1;
+    const viaSave = !!intentArg?.viaSave;
+    sessionRef.current.keys = keysRow;
+    const intent = { mode: 'missing', keysRow, extraPriorRefs, viaSave };
+    const markOverLimit = (stage) => {
+      overLimitIntentRef.current = intent;
+      dirtyRef.current = true;
+      setOverlayState({ type: 'over-limit', stage, intent });
+    };
+    let snap;
+    try {
+      snap = await encryptVault(vaultRef.current, sessionRef.current.dekKey, vaultAad(uid, version));
+    } catch (e) {
+      if (String(e?.message || '').includes('plaintext exceeds')) markOverLimit('plaintext');
+      else setOverlayState({ type: 'missing', error: e?.message });
+      return;
+    }
+    if (snap.ciphertext.length > MAX_CIPHERTEXT_CHARS) {
+      pendingSnapshotRef.current = { version, nonce: snap.nonce, ciphertext: snap.ciphertext, editSeq: editSeqRef.current, baseVersion: baseV, overLimit: true };
+      writePendingCacheDoc({ version, nonce: snap.nonce, ciphertext: snap.ciphertext }, { baseVersion: baseV, base: baseRef.current, lastSent: null });
+      markOverLimit('ciphertext');
+      return;
+    }
+    const ref = { version, nonce: snap.nonce, sha256: await sha256Hex(snap.ciphertext) };
+    const prior = [];
+    const pushRef = (r) => { if (r && r.version && r.nonce && r.sha256 && !refsEqualRef(r, ref) && !prior.some((x) => refsEqualRef(x, r))) prior.push(r); };
+    if (extraPriorRefs) extraPriorRefs.forEach(pushRef);
+    else { pushRef(lastSentRef.current); pushRef(baseRef.current); }
+    lastSentRef.current = ref;
+    const snapshot = { version, nonce: snap.nonce, ciphertext: snap.ciphertext };
+    pendingSnapshotRef.current = { ...snapshot, editSeq: editSeqRef.current, baseVersion: baseV };
+    writePendingCacheDoc(snapshot);
+    const res = viaSave
+      ? await saveVault(supabase, uid, baseV, snapshot, ref, sessionRef.current)
+      : await insertVaultSnapshot(supabase, uid, baseV, snapshot, prior, sessionRef.current);
+    if (res.status === 'saved') {
+      baseVersionRef.current = version;
+      baseRef.current = ref;
+      lastSentRef.current = null;
+      dirtyRef.current = false;
+      unsentRef.current = false;
+      pendingSnapshotRef.current = null;
+      overLimitIntentRef.current = null;
+      overLimitResumeRef.current = null;
+      cleanSnapshotRef.current = snapshot;
+      writeCleanCacheDoc();
+      setOverLimitState(null);
+      setOverlayState(null);
+      return;
+    }
+    if (res.status === 'prior_matched' && res.server) {
+      baseVersionRef.current = res.server.version;
+      baseRef.current = res.server;
+      lastSentRef.current = null;
+      pendingSnapshotRef.current = null;
+      overLimitIntentRef.current = null;
+      overLimitResumeRef.current = null;
+      // The row already exists at the prior version: re-mint fresh and CAS-update it.
+      await recreateWithKeys(uid, keysRow, [res.server], { ...(intentArg || {}), viaSave: true });
+      return;
+    }
+    if (res.status === 'conflict') setOverlayState({ type: 'conflict', serverVersion: res.serverVersion || 1 });
+    else if (res.status === 'missing') setOverlayState({ type: 'missing', error: res.error || 'Server copy missing' });
+    else if (res.status === 'rekeyed') setOverlayState({ type: 'rekeyed' });
+    else if (res.status === 'terminal') setOverlayState({ type: 'terminal', error: res.error });
+    else setOverlayState({ type: 'missing', error: res.error || 'Could not recreate vault' });
+  }, [setOverlayState, writeCleanCacheDoc, writePendingCacheDoc]);
+  recreateWithKeysRef.current = recreateWithKeys;
+
+  // Rollback handlers
+  const handleRollbackUseServer = useCallback(async () => {
+    const uid = userIdRef.current;
+    if (!uid || !sessionRef.current.dekKey) return;
+    const [kv, vr] = await Promise.all([fetchVaultKeys(supabase, uid), fetchVault(supabase, uid)]);
+    if (!kv.ok || !vr.ok) { setOverlayState({ type: 'rollback', serverVersion: overlayRef.current?.serverVersion ?? 0, error: kv.error || vr.error || 'Could not verify server vault' }); return; }
+    if (!kv.row) { setOverlayState({ type: 'missing-keys' }); return; }
+    if (!vr.row) { setOverlayState({ type: 'missing' }); return; }
+    const kVal = validateVaultKeysRow(kv.row, uid);
+    if (!kVal.ok) { setOverlayState({ type: 'rekeyed' }); return; }
+    let dec;
+    try { dec = await decryptVault(vr.row.nonce, vr.row.ciphertext, sessionRef.current.dekKey, vaultAad(uid, vr.row.version)); }
+    catch { setOverlayState({ type: 'rekeyed' }); return; }
+    const val = validateVault(dec);
+    if (!val.ok) { setOverlayState({ type: 'format-corrupted', message: val.error }); return; }
+    sessionRef.current.keys = kVal.keys;
+    refreshCacheKeys(kVal.keys);
+    const ref = { version: vr.row.version, nonce: vr.row.nonce, sha256: await sha256Hex(vr.row.ciphertext) };
+    clearSyncTimers();
+    cancelPendingUndo();
+    baseVersionRef.current = vr.row.version; baseRef.current = ref; lastSentRef.current = null;
+    pendingSnapshotRef.current = null; dirtyRef.current = false; unsentRef.current = false;
+    overLimitIntentRef.current = null; overLimitResumeRef.current = null;
+    cleanSnapshotRef.current = { version: vr.row.version, nonce: vr.row.nonce, ciphertext: vr.row.ciphertext };
+    vaultRef.current = val.vault;
+    const checked = [...checkedIdsRef.current].filter((id) => val.vault.portfolios.some((p) => p.id === id));
+    if (checked.length === 0 && val.vault.portfolios[0]) checked.push(val.vault.portfolios[0].id);
+    hydrateFromVaultDoc(val.vault, checked, checked.includes(activePidRef.current) ? activePidRef.current : checked[0]);
+    writeCleanCacheDoc();
+    setOverLimitState(null);
+    setOverlayState(null);
+  }, [cancelPendingUndo, clearSyncTimers, hydrateFromVaultDoc, refreshCacheKeys, setOverlayState, writeCleanCacheDoc]);
+
+  const handleRollbackRestore = useCallback(async (intentArg = null) => {
+    const uid = userIdRef.current;
+    const serverVersion = intentArg?.serverVersion ?? overlayRef.current?.serverVersion ?? 0;
+    const [kv, vr] = await Promise.all([fetchVaultKeys(supabase, uid), fetchVault(supabase, uid)]);
+    if (!kv.ok || !vr.ok) { setOverlayState({ type: 'rollback', serverVersion, error: kv.error || vr.error || 'Could not verify vault keys' }); return; }
+    if (!kv.row) { setOverlayState({ type: 'missing-keys' }); return; }
+    if (!vr.row) { setOverlayState({ type: 'missing' }); return; }
+    const kVal = validateVaultKeysRow(kv.row, uid);
+    if (!kVal.ok) { setOverlayState({ type: 'rekeyed' }); return; }
+    try {
+      const dec = await decryptVault(vr.row.nonce, vr.row.ciphertext, sessionRef.current.dekKey, vaultAad(uid, vr.row.version));
+      const val = validateVault(dec);
+      if (!val.ok) throw new Error('invalid');
+      refreshCacheKeys(kVal.keys);
+    } catch { setOverlayState({ type: 'rekeyed' }); return; }
+    if (vr.row.version !== serverVersion) {
+      if (vr.row.version >= baseVersionRef.current) setOverlayState({ type: 'conflict', serverVersion: vr.row.version });
+      else setOverlayState({ type: 'rollback', serverVersion: vr.row.version });
+      return;
+    }
+    let cachedVault;
+    if (intentArg) {
+      cachedVault = vaultRef.current;
+    } else {
+      const cacheRes = readVaultCache(uid);
+      if (cacheRes.status !== 'ok' || cacheRes.cache.pending) {
+        setOverlayState({ type: 'rollback', serverVersion, error: 'The local cached copy is no longer available to restore.' });
+        return;
+      }
+      const rc = cacheRes.cache;
+      try {
+        const decCache = await decryptVault(rc.nonce, rc.ciphertext, sessionRef.current.dekKey, vaultAad(uid, rc.version), { maxCiphertextChars: MAX_CACHE_CIPHERTEXT_CHARS });
+        const valCache = validateVault(decCache);
+        if (!valCache.ok) throw new Error(valCache.error || 'invalid');
+        cachedVault = valCache.vault;
+      } catch {
+        setOverlayState({ type: 'rollback', serverVersion, error: 'The local cached copy could not be decrypted or validated.' });
+        return;
+      }
+      clearSyncTimers();
+      cancelPendingUndo();
+      vaultRef.current = cachedVault;
+      const checked0 = [...checkedIdsRef.current].filter((id) => cachedVault.portfolios.some((p) => p.id === id));
+      if (checked0.length === 0 && cachedVault.portfolios[0]) checked0.push(cachedVault.portfolios[0].id);
+      hydrateFromVaultDoc(cachedVault, checked0, checked0.includes(activePidRef.current) ? activePidRef.current : checked0[0]);
+    }
+    if (!cachedVault) { setOverlayState({ type: 'rollback', serverVersion, error: 'No local copy to restore.' }); return; }
+    const targetV = serverVersion + 1;
+    const serverRef = { version: vr.row.version, nonce: vr.row.nonce, sha256: await sha256Hex(vr.row.ciphertext) };
+    const markOverLimit = (stage) => {
+      const intent = { mode: 'rollback', serverVersion };
+      overLimitIntentRef.current = intent;
+      dirtyRef.current = true;
+      setOverlayState({ type: 'over-limit', stage, intent });
+    };
+    let snap;
+    try { snap = await encryptVault(cachedVault, sessionRef.current.dekKey, vaultAad(uid, targetV)); }
+    catch (e) {
+      if (String(e?.message || '').includes('plaintext exceeds')) markOverLimit('plaintext');
+      else setOverlayState({ type: 'rollback', serverVersion, error: e?.message });
+      return;
+    }
+    if (snap.ciphertext.length > MAX_CIPHERTEXT_CHARS) {
+      pendingSnapshotRef.current = { version: targetV, nonce: snap.nonce, ciphertext: snap.ciphertext, editSeq: editSeqRef.current, baseVersion: serverVersion, overLimit: true };
+      writePendingCacheDoc({ version: targetV, nonce: snap.nonce, ciphertext: snap.ciphertext }, { baseVersion: serverVersion, base: serverRef, lastSent: null });
+      markOverLimit('ciphertext');
+      return;
+    }
+    const ref = { version: targetV, nonce: snap.nonce, sha256: await sha256Hex(snap.ciphertext) };
+    const snapshot = { version: targetV, nonce: snap.nonce, ciphertext: snap.ciphertext };
+    pendingSnapshotRef.current = { ...snapshot, editSeq: editSeqRef.current, baseVersion: serverVersion };
+    lastSentRef.current = ref;
+    writePendingCacheDoc(snapshot, { baseVersion: serverVersion, base: serverRef, lastSent: ref });
+    const res = await saveVault(supabase, uid, serverVersion, snapshot, ref, sessionRef.current);
+    if (res.status === 'saved') {
+      baseVersionRef.current = targetV; baseRef.current = ref; lastSentRef.current = null;
+      dirtyRef.current = false; unsentRef.current = false; pendingSnapshotRef.current = null;
+      overLimitIntentRef.current = null; overLimitResumeRef.current = null;
+      cleanSnapshotRef.current = { version: targetV, nonce: snap.nonce, ciphertext: snap.ciphertext };
+      writeCleanCacheDoc(); setOverLimitState(null); setOverlayState(null);
+    } else if (res.status === 'conflict') setOverlayState({ type: 'conflict', serverVersion: res.serverVersion || targetV });
+    else if (res.status === 'missing') setOverlayState({ type: 'missing' });
+    else if (res.status === 'rekeyed') setOverlayState({ type: 'rekeyed' });
+    else if (res.status === 'terminal') setOverlayState({ type: 'terminal', error: res.error });
+    else setOverlayState({ type: 'rollback', serverVersion, error: res.error || 'Save failed' });
+  }, [cancelPendingUndo, clearSyncTimers, hydrateFromVaultDoc, refreshCacheKeys, setOverlayState, writeCleanCacheDoc, writePendingCacheDoc]);
+  rollbackRestoreRef.current = handleRollbackRestore;
+
+  // Cached local copy credential decrypt (download / discard flows)
+  const decryptWithCachedCredential = useCallback(async (uid, cache, credType, cred) => {
+    const keysVal = validateVaultKeysRow(cache.keys, uid);
+    if (!keysVal.ok) { const e = new Error('Cached copy is damaged'); e.kind = 'damaged'; throw e; }
+    const k = keysVal.keys;
+    const credErr = () => {
+      const e = new Error(credType === 'recovery' ? 'Wrong recovery code or damaged key data' : 'Wrong passphrase or damaged key data');
+      e.kind = 'cred';
+      return e;
+    };
+    let raw = null;
+    let dek;
+    try {
+      let kek;
+      if (credType === 'recovery') {
+        let norm;
+        try { norm = normalizeRecoveryCode(cred); } catch { throw credErr(); }
+        kek = await deriveKek(norm, k.recovery_salt, k.iterations, k.key_version);
+        raw = await unwrapDek(k.recovery_wrapped_dek, k.recovery_nonce, kek, recoveryAad(uid, k.key_version));
+      } else {
+        kek = await deriveKek(cred, k.salt, k.iterations, k.key_version);
+        raw = await unwrapDek(k.wrapped_dek, k.wrapped_nonce, kek, dekAad(uid, k.key_version));
+      }
+      dek = await importDekKey(raw);
+    } catch (e) {
+      if (e && e.kind === 'cred') throw e;
+      throw credErr();
+    } finally {
+      if (raw) raw.fill(0);
+    }
+    let dec;
+    try {
+      dec = await decryptVault(cache.nonce, cache.ciphertext, dek, vaultAad(uid, cache.version), { maxCiphertextChars: MAX_CACHE_CIPHERTEXT_CHARS });
+    } catch {
+      const e = new Error('Cached copy is damaged'); e.kind = 'damaged'; throw e;
+    }
+    const val = validateVault(dec);
+    if (!val.ok) { const e = new Error('Cached copy is damaged'); e.kind = 'damaged'; throw e; }
+    return val.vault;
+  }, []);
+
+  const handleCachedDownload = useCallback(async (credType, cred) => {
+    const uid = userIdRef.current || userRef.current?.id;
+    const cacheRes = readVaultCache(uid);
+    if (cacheRes.status !== 'ok') return { ok: false, error: 'Local encrypted backup is damaged' };
+    try {
+      const vault = await decryptWithCachedCredential(uid, cacheRes.cache, credType, cred);
+      exportVaultBackup(vault);
+      setCredModal((m) => m ? { ...m, downloaded: true, error: null } : m);
+      return { ok: true };
+    } catch (e) {
+      const msg = e?.kind === 'cred'
+        ? (credType === 'recovery' ? 'Wrong recovery code or damaged key data' : 'Wrong passphrase or damaged key data')
+        : 'Cached copy is damaged';
+      setCredModal((m) => m ? { ...m, downloaded: false, error: msg } : m);
+      return { ok: false, error: msg };
+    }
+  }, [decryptWithCachedCredential]);
+
+  const handleCacheDiscardContinue = useCallback(async () => {
+    const uid = userIdRef.current || userRef.current?.id;
+    if (!uid) return;
+    if (!window.confirm('This discards the local pending copy permanently; have you downloaded a backup?')) return;
+    const epoch = epochRef.current;
+    const showErr = (msg) => {
+      if (epoch !== epochRef.current) return;
+      setCredModal((m) => m ? { ...m, error: msg } : m);
+      const ov = overlayRef.current;
+      if (ov && ov.type === 'cache-mismatch') setOverlayState({ ...ov, error: msg });
+    };
+    const kv = await fetchVaultKeys(supabase, uid);
+    if (epoch !== epochRef.current) return;
+    if (!kv.ok || !kv.row) { showErr(kv.offline ? 'Could not reach sync service. Retry.' : (kv.error || 'Could not load vault keys')); return; }
+    const kVal = validateVaultKeysRow(kv.row, uid);
+    if (!kVal.ok) { showErr('Vault unavailable'); return; }
+    if (!sessionRef.current.dekKey) { showErr('Unlock credentials required'); return; }
+    const vr = await fetchVault(supabase, uid);
+    if (epoch !== epochRef.current) return;
+    if (!vr.ok) { showErr(vr.offline ? 'Could not reach sync service. Retry.' : (vr.error || 'Could not reach server')); return; }
+    if (!vr.row) { setOverlayState({ type: 'missing' }); setCredModal(null); return; }
+    let dec;
+    try { dec = await decryptVault(vr.row.nonce, vr.row.ciphertext, sessionRef.current.dekKey, vaultAad(uid, vr.row.version)); }
+    catch { showErr('Server vault could not be decrypted'); return; }
+    const val = validateVault(dec);
+    if (!val.ok) { showErr(val.error || 'Invalid server vault'); return; }
+    sessionRef.current = { dekKey: sessionRef.current.dekKey, keys: kVal.keys };
+    const ref = { version: vr.row.version, nonce: vr.row.nonce, sha256: await sha256Hex(vr.row.ciphertext) };
+    if (epoch !== epochRef.current) return;
+    const cleanSnap = { version: vr.row.version, nonce: vr.row.nonce, ciphertext: vr.row.ciphertext };
+    baseVersionRef.current = vr.row.version; baseRef.current = ref; lastSentRef.current = null; pendingSnapshotRef.current = null;
+    cleanSnapshotRef.current = cleanSnap; dirtyRef.current = false; unsentRef.current = false;
+    vaultRef.current = val.vault;
+    const checked = [...checkedIdsRef.current].filter((id) => val.vault.portfolios.some((p) => p.id === id));
+    if (checked.length === 0 && val.vault.portfolios[0]) checked.push(val.vault.portfolios[0].id);
+    hydrateFromVaultDoc(val.vault, checked, checked.includes(activePidRef.current) ? activePidRef.current : checked[0]);
+    cacheStatusRef.current = 'ok';
+    writeCleanCacheDoc({ keys: kVal.keys });
+    setCredModal(null);
+    setOverlayState(null);
+  }, [hydrateFromVaultDoc, setOverlayState, writeCleanCacheDoc]);
+
+  const handleDeleteDamagedCache = useCallback(async () => {
+    const uid = userIdRef.current || userRef.current?.id;
+    if (!uid) return;
+    const ok = window.confirm('Delete the damaged local encrypted backup? This cannot be undone.');
+    if (!ok) return;
+    clearVaultCache(uid);
+    setCacheStatusAndRef('absent', null);
+    setCacheDamagedNotice(false);
+    setIncompleteRestore(null);
+    if (overlayRef.current && overlayRef.current.type === 'cache-damaged') setOverlayState(null);
+    setBootError((b) => (b && b.type === 'cache-damaged' ? null : b));
+    if (authPhaseRef.current === 'unlock') {
+      if (offlineMode || offlineRef.current) {
+        setBootError({ type: 'unreachable' });
+      } else if (canWriteCleanCacheAfterDelete()) {
+        const base = baseRef.current;
+        const clean = cleanSnapshotRef.current;
+        if (base && clean && sessionRef.current.keys) {
+          const doc = {
+            keys: sessionRef.current.keys,
+            profile: normalizeProfilePrefs(profilePrefsRef.current),
+            profileDirty: !!profileDirtyRef.current,
+            pending: !!dirtyRef.current,
+            baseVersion: baseVersionRef.current,
+            version: dirtyRef.current && pendingSnapshotRef.current ? pendingSnapshotRef.current.version : base.version,
+            nonce: dirtyRef.current && pendingSnapshotRef.current ? pendingSnapshotRef.current.nonce : clean.nonce,
+            ciphertext: dirtyRef.current && pendingSnapshotRef.current ? pendingSnapshotRef.current.ciphertext : clean.ciphertext,
+            base, lastSent: lastSentRef.current,
+            ownedLocalKeys: [...ownedLocalKeysRef.current],
+          };
+          const res = writeVaultCache(uid, doc);
+          if (res.ok) { cacheStatusRef.current = 'ok'; cacheRef.current = doc; }
+        }
+      }
+    }
+  }, [offlineMode, setOverlayState]);
+
+  function canWriteCleanCacheAfterDelete() {
+    return !!sessionRef.current.keys && !!cleanSnapshotRef.current;
+  }
+
+  const openLocalVaultToReduce = useCallback(() => {
+    setOverlayState(null);
+    // keep overLimitState? Keep visible banner while editing.
+  }, [setOverlayState]);
+
+  // ─── Listeners: online / visibility / beforeunload / storage ────────────
+
+  useEffect(() => {
+    const onOnline = () => {
+      setOfflineFlag(false);
+      if (authPhaseRef.current === 'unlocked' && isValidSession()) {
+        backoffMsRef.current = 5000;
+        lastAttemptRef.current = 0;
+        if (profileDirtyRef.current) pushProfile();
+        if (dirtyRef.current || pendingSnapshotRef.current) scheduleSaveRef.current?.(0);
+      }
+    };
+    const onVisibility = () => {
+      if (document.visibilityState === 'hidden') {
+        if (authPhaseRef.current === 'unlocked' && overlayRef.current?.type !== 'terminal' && (dirtyRef.current || pendingSnapshotRef.current)) mintTeardownSnapshot();
+      }
+    };
+    const onPageHide = () => {
+      if (authPhaseRef.current === 'unlocked' && overlayRef.current?.type !== 'terminal' && (dirtyRef.current || pendingSnapshotRef.current)) mintTeardownSnapshot();
+    };
+    const onBeforeUnload = (e) => {
+      if (unsentRef.current || inFlightRef.current) {
+        e.preventDefault();
+        e.returnValue = '';
+        return '';
+      }
+    };
+    const onStorage = async (e) => {
+      if (!e.key) return;
+      const authKey = authTokenKey();
+      if (authKey && e.key === authKey && e.newValue === null) {
+        if (!voluntarySignOutRef.current) {
+          // involuntary signed out from other tab
+          setUser(null);
+        }
+        return;
+      }
+      const uid = userIdRef.current;
+      if (!uid || e.key !== `investo-vault-${uid}`) return;
+      if (authPhaseRef.current !== 'unlocked' || !sessionRef.current.dekKey) return;
+      const cacheRes = readVaultCache(uid);
+      if (cacheRes.status !== 'ok') return;
+      const c = cacheRes.cache;
+      const sigParts = [c.baseVersion, c.version, c.nonce, c.ciphertext, c.base, c.lastSent];
+      const sig = JSON.stringify(sigParts);
+      if (lastCacheSigRef.current === sig) return;
+      if (dirtyRef.current || inFlightRef.current) {
+        lastCacheSigRef.current = sig;
+        let serverVersion = c.version;
+        try {
+          const vr0 = await fetchVault(supabase, uid);
+          if (vr0.ok && vr0.row) serverVersion = vr0.row.version;
+        } catch { /* ignore */ }
+        setOverlayState({ type: 'conflict', serverVersion });
+        return;
+      }
+      lastCacheSigRef.current = sig;
+      let serverVault = null;
+      let serverRef = null;
+      const vr = await fetchVault(supabase, uid);
+      if (vr.ok && vr.row) {
+        try {
+          const dec = await decryptVault(vr.row.nonce, vr.row.ciphertext, sessionRef.current.dekKey, vaultAad(uid, vr.row.version));
+          const val = validateVault(dec);
+          if (!val.ok) { setOverlayState({ type: 'rekeyed' }); return; }
+          serverVault = val.vault;
+          serverRef = { version: vr.row.version, nonce: vr.row.nonce, sha256: await sha256Hex(vr.row.ciphertext) };
+        } catch {
+          setOverlayState({ type: 'rekeyed' });
+          return;
+        }
+      }
+      let adoptedVault = serverVault;
+      let adoptedBaseVersion = serverRef ? serverRef.version : null;
+      let adoptedBase = serverRef;
+      let adoptedClean = serverRef ? { version: vr.row.version, nonce: vr.row.nonce, ciphertext: vr.row.ciphertext } : null;
+      let adoptedPending = null;
+      if (c.pending) {
+        let decP = null;
+        try {
+          decP = await decryptVault(c.nonce, c.ciphertext, sessionRef.current.dekKey, vaultAad(uid, c.version), { maxCiphertextChars: MAX_CACHE_CIPHERTEXT_CHARS });
+        } catch { decP = null; }
+        const valP = decP ? validateVault(decP) : { ok: false };
+        if (!valP.ok) { setOverlayState({ type: 'cache-mismatch', stage: 'multi-tab' }); return; }
+        adoptedVault = valP.vault;
+        adoptedBaseVersion = c.baseVersion;
+        adoptedBase = c.base;
+        adoptedClean = null;
+        adoptedPending = c;
+      }
+      if (!adoptedVault) return;
+      baseVersionRef.current = adoptedBaseVersion;
+      baseRef.current = adoptedBase;
+      lastSentRef.current = adoptedPending ? (adoptedPending.lastSent || null) : null;
+      pendingSnapshotRef.current = adoptedPending
+        ? { version: adoptedPending.version, nonce: adoptedPending.nonce, ciphertext: adoptedPending.ciphertext, editSeq: editSeqRef.current, baseVersion: adoptedPending.baseVersion }
+        : null;
+      dirtyRef.current = !!adoptedPending;
+      unsentRef.current = false;
+      cleanSnapshotRef.current = adoptedClean;
+      vaultRef.current = adoptedVault;
+      const checked = [...checkedIdsRef.current].filter((id) => adoptedVault.portfolios.some((p) => p.id === id));
+      if (checked.length === 0 && adoptedVault.portfolios[0]) checked.push(adoptedVault.portfolios[0].id);
+      hydrateFromVaultDoc(adoptedVault, checked, checked.includes(activePidRef.current) ? activePidRef.current : checked[0]);
+      if (adoptedPending) scheduleSaveRef.current?.(0);
+    };
+    window.addEventListener('online', onOnline);
+    document.addEventListener('visibilitychange', onVisibility);
+    window.addEventListener('pagehide', onPageHide);
+    window.addEventListener('beforeunload', onBeforeUnload);
+    window.addEventListener('storage', onStorage);
+    return () => {
+      window.removeEventListener('online', onOnline);
+      document.removeEventListener('visibilitychange', onVisibility);
+      window.removeEventListener('pagehide', onPageHide);
+      window.removeEventListener('beforeunload', onBeforeUnload);
+      window.removeEventListener('storage', onStorage);
+    };
+  }, [hydrateFromVaultDoc, isValidSession, mintTeardownSnapshot, pushProfile, setOfflineFlag, setOverlayState]);
+
+  // Reconnect re-resolve session (online)
+  useEffect(() => {
+    const onOnlineResolve = async () => {
+      if (!supabase) return;
+      if (authFallbackBlockedRef.current && resolveAuthRef.current) {
+        resolveAuthRef.current();
+        return;
+      }
+      try {
+        const res = await supabase.auth.getSession();
+        const err = res?.error || null;
+        if (err && isRetryableAuthError(err)) return;
+        const sessUser = res?.data?.session?.user;
+        const curId = userRef.current?.id || null;
+        if (sessUser?.id && sessUser.id !== curId) setUser(normalizeUser(sessUser));
+        else if (!sessUser && curId && !voluntarySignOutRef.current) setUser(null);
+      } catch { /* ignore */ }
+    };
+    window.addEventListener('online', onOnlineResolve);
+    return () => window.removeEventListener('online', onOnlineResolve);
+  }, []);
+
 
   // Track overview panel height for chart sync
   useEffect(() => {
@@ -630,15 +3710,17 @@ const App = () => {
   const handleSearch = useCallback(async (query) => {
     const q = query.trim();
     if (q.length < 2) { setSearchResults([]); return; }
+    const epoch = epochRef.current;
     setIsSearching(true);
     setFetchError(null);
     try {
       const results = await searchTickers(q);
+      if (epoch !== epochRef.current) return;
       setSearchResults(results);
     } catch {
-      setFetchError('Search failed. Please try again.');
+      if (epoch === epochRef.current) setFetchError('Search failed. Please try again.');
     } finally {
-      setIsSearching(false);
+      if (epoch === epochRef.current) setIsSearching(false);
     }
   }, []);
 
@@ -650,12 +3732,19 @@ const App = () => {
 
   // ─── Modal helpers ─────────────────────────────────────────────────────────
 
+  const handleModalPriceChange = useCallback((value) => {
+    setModalPrice(value);
+    setPriceTouched(true);
+  }, []);
+
   const openBuyModal = useCallback(() => {
     setModalAmount(DEFAULT_AMOUNT);
     setModalDate(TODAY);
     setModalPrice(null);
+    setPriceTouched(false);
     setModalInputMode('amount');
     setModalShares('');
+    setEditError(null);
     setStagedAsset(null);
     setModalPortfolioId(portfolioId);
     setModalMode('buy');
@@ -665,8 +3754,10 @@ const App = () => {
     setModalAmount(DEFAULT_AMOUNT);
     setModalDate(TODAY);
     setModalPrice(null);
+    setPriceTouched(false);
     setModalInputMode('amount');
     setModalShares('');
+    setEditError(null);
     setSellTicker(preselectedTicker);
     setModalPortfolioId(portfolioId);
     setModalMode('sell');
@@ -675,6 +3766,11 @@ const App = () => {
   const openDepositModal = useCallback(() => {
     setModalAmount(DEFAULT_AMOUNT);
     setModalDate(TODAY);
+    setModalPrice(null);
+    setPriceTouched(false);
+    setModalInputMode('amount');
+    setModalShares('');
+    setEditError(null);
     setModalPortfolioId(portfolioId);
     setModalMode('deposit');
   }, [portfolioId]);
@@ -682,6 +3778,11 @@ const App = () => {
   const openWithdrawModal = useCallback(() => {
     setModalAmount(DEFAULT_AMOUNT);
     setModalDate(TODAY);
+    setModalPrice(null);
+    setPriceTouched(false);
+    setModalInputMode('amount');
+    setModalShares('');
+    setEditError(null);
     setModalPortfolioId(portfolioId);
     setModalMode('withdraw');
   }, [portfolioId]);
@@ -692,8 +3793,10 @@ const App = () => {
     setModalAmount(DEFAULT_AMOUNT);
     setModalDate(TODAY);
     setModalPrice(null);
+    setPriceTouched(false);
     setModalInputMode('amount');
     setModalShares('');
+    setEditError(null);
     setStagedAsset({ symbol: ticker, name: asset.name });
     setModalPortfolioId(portfolioId);
     setModalMode('buy');
@@ -711,15 +3814,16 @@ const App = () => {
     setAiImportRows(null);
     setImportAiStatus(null);
     setImportConsolidate(false);
+    setEditError(null);
+    setPriceTouched(false);
   }, []);
 
   // Resolve shares from a monetary amount: convert to native currency, divide by native price
   // Uses livePriceCacheRef to avoid hook ordering issues (only called from event handlers)
   const resolveShares = useCallback((ticker, amount, date, priceOverride = null) => {
     const cache = livePriceCacheRef.current;
-    // Get native price on the date
-    const nativePrice = priceOverride || cache?.[ticker]?.findLast(p => p.date <= date)?.price;
-    if (!nativePrice || nativePrice <= 0) return null;
+    const nativePrice = priceOverride ?? cache?.[ticker]?.findLast(p => p.date <= date)?.price ?? null;
+    if (nativePrice == null || !Number.isFinite(nativePrice) || nativePrice <= 0) return null;
     // Convert the entered amount (in displayCurrency) to the asset's native currency
     const native = assetCurrencies[ticker];
     let nativeAmount = amount;
@@ -739,10 +3843,11 @@ const App = () => {
 
   const openEditModal = useCallback((tx) => {
     setEditingTx(tx);
+    setEditError(null);
+    setPriceTouched(false);
     // For shares-based txs, compute display amount from shares * priceAtEntry * exchange rate
     let amount;
     if (tx.shares != null && tx.priceAtEntry != null && tx.ticker !== CASH_TICKER) {
-      // Show the display-currency equivalent
       const native = assetCurrencies[tx.ticker];
       let rate = 1;
       if (native && native !== displayCurrency) {
@@ -751,150 +3856,322 @@ const App = () => {
           else break;
         }
         if (native === 'USD' && displayCurrency === 'EUR') rate = 1 / rate;
-        // if native === 'EUR' && displayCurrency === 'USD', rate is already EURUSD
       }
       amount = Math.round(tx.shares * tx.priceAtEntry * rate * 100) / 100;
+    } else if (typeof tx.amount === 'number') {
+      amount = tx.amount;
+    } else if (typeof tx.amount === 'string' && tx.amount.trim() !== '' && Number.isFinite(Number(tx.amount))) {
+      amount = Number(tx.amount);
     } else {
-      amount = typeof tx.amount === 'number' ? tx.amount : Number(tx.amount) || 0;
+      amount = 0;
     }
     setModalAmount(amount);
-    // Ensure date is always a string
-    const date = typeof tx.date === 'string' ? tx.date : String(tx.date || TODAY);
+    const date = typeof tx.date === 'string' ? tx.date : String(tx.date ?? TODAY);
     setModalDate(date);
-    setModalPrice(tx.priceAtEntry || tx.price || null);
+    setModalPrice(tx.priceAtEntry ?? tx.price ?? null);
     setModalInputMode('amount');
-    // Pre-compute shares
     let shares = '';
     if (tx.ticker !== CASH_TICKER) {
       if (tx.shares != null) {
-        shares = String(Math.round(tx.shares * 10000) / 10000);
+        shares = String(Math.round(Number(tx.shares) * 10000) / 10000);
       } else {
-        const price = tx.price || priceCache?.[tx.ticker]?.findLast(p => p.date <= tx.date)?.price;
-        if (price && price > 0) shares = String(Math.round((amount / price) * 10000) / 10000);
+        const price = tx.price ?? priceCache?.[tx.ticker]?.findLast(p => p.date <= tx.date)?.price ?? null;
+        if (price != null && Number.isFinite(price) && price > 0) shares = String(Math.round((Number(amount) / price) * 10000) / 10000);
       }
     }
     setModalShares(shares);
-    setModalPortfolioId(portfolioId);
+    setModalPortfolioId(tx.portfolioId || portfolioId);
     setModalMode('edit');
   }, [priceCache, assetCurrencies, displayCurrency, exchangeRates, portfolioId]);
 
   const saveEdit = useCallback((overrideAmount = null, overrideDate = null, overridePrice = null) => {
     if (!editingTx) return;
+    const isCash = editingTx.ticker === CASH_TICKER || editingTx.type === 'deposit' || editingTx.type === 'withdraw';
+    const sharesMode = !isCash && modalInputMode === 'shares';
     const rawAmount = overrideAmount !== null ? overrideAmount : modalAmount;
-    // Convert to number if it's a string
-    const numAmount = typeof rawAmount === 'string' ? Number(rawAmount) : rawAmount;
-    // Ensure amount is a valid number
-    const amountToSave = (!isNaN(numAmount) && isFinite(numAmount) && numAmount > 0) 
-      ? numAmount 
-      : (editingTx.amount || DEFAULT_AMOUNT);
+    const numAmount = typeof rawAmount === 'string'
+      ? (rawAmount.trim() === '' ? NaN : Number(rawAmount))
+      : rawAmount;
     const dateToSave = overrideDate !== null ? overrideDate : modalDate;
-    const priceToSave = overridePrice !== null ? overridePrice : modalPrice;
-    const targetPid = modalPortfolioId || portfolioId;
-    const movingPortfolio = supabase && targetPid && editingTx.portfolioId && targetPid !== editingTx.portfolioId;
-    let updatedFields = null;
-    setTransactions((prev) =>
-      prev.map((tx) => {
-        if (tx.id !== editingTx.id) return tx;
-        // For non-cash txs, recompute shares
-        if (tx.ticker !== CASH_TICKER) {
-          const resolved = resolveShares(tx.ticker, amountToSave, dateToSave, priceToSave || null);
-          if (resolved) {
-            updatedFields = { shares: resolved.shares, priceAtEntry: resolved.priceAtEntry, date: dateToSave };
-            return { id: tx.id, ticker: tx.ticker, type: tx.type, portfolioId: targetPid, ...updatedFields };
-          }
-        }
-        // Cash tx or fallback
-        updatedFields = { amount: amountToSave, date: dateToSave };
-        const updated = { ...tx, ...updatedFields, portfolioId: targetPid };
-        if (priceToSave) updated.price = priceToSave;
-        else delete updated.price;
-        return updated;
-      }),
-    );
-    if (supabase && updatedFields) updateTransaction(supabase, editingTx.id, updatedFields);
-    if (movingPortfolio) {
-      moveTransaction(supabase, editingTx.id, targetPid);
-      // Ensure the asset exists in the target portfolio
-      const asset = selectedAssets[editingTx.ticker];
-      if (asset) upsertAsset(supabase, targetPid, { ticker: editingTx.ticker, name: asset.name, color: asset.color });
-      // Remove from local state if the target portfolio isn't currently visible
-      if (!checkedPortfolioIds.has(targetPid)) {
-        setTransactions((prev) => prev.filter((tx) => tx.id !== editingTx.id));
+    const touched = priceTouched || overridePrice !== null;
+    const modalPriceVal = overridePrice !== null ? overridePrice : modalPrice;
+    const priceVal = modalPriceVal === '' ? null : modalPriceVal;
+    const targetPid = modalPortfolioId || editingTx.portfolioId || portfolioId;
+    const sourcePid = editingTx.portfolioId || portfolioId;
+    const guestEdit = !vaultRef.current;
+    const editId = guestEdit
+      ? guestCanonicalTxId(editingTx.id, transactions.filter((t) => t !== editingTx && t.id !== editingTx.id))
+      : editingTx.id;
+    const base = {
+      id: editId,
+      ticker: editingTx.ticker,
+      type: editingTx.type,
+      date: dateToSave,
+    };
+    let candidate;
+    if (isCash) {
+      if (!Number.isFinite(numAmount) || numAmount <= 0) { setEditError('Enter a valid amount'); return; }
+      const pricePart = touched
+        ? (priceVal ?? null)
+        : (editingTx.price ?? null);
+      candidate = {
+        ...base,
+        shares: null,
+        priceAtEntry: null,
+        amount: numAmount,
+        currency: editingTx.currency ?? null,
+        price: pricePart,
+      };
+    } else if (sharesMode) {
+      const sharesNum = typeof modalShares === 'string' ? Number(modalShares) : modalShares;
+      if (!Number.isFinite(sharesNum) || sharesNum <= 0) { setEditError('Enter a valid number of shares'); return; }
+      if (modalPriceVal == null || modalPriceVal === '' || !Number.isFinite(Number(modalPriceVal)) || Number(modalPriceVal) < 0) {
+        setEditError('Enter a valid price');
+        return;
+      }
+      candidate = {
+        ...base,
+        shares: sharesNum,
+        priceAtEntry: Number(modalPriceVal),
+        amount: null,
+        currency: null,
+        price: touched ? null : (editingTx.price ?? null),
+      };
+    } else {
+      if (!Number.isFinite(numAmount) || numAmount <= 0) { setEditError('Enter a valid amount'); return; }
+      const resolveOverride = touched
+        ? priceVal
+        : (editingTx.price ?? priceVal ?? null);
+      const resolved = resolveShares(editingTx.ticker, numAmount, dateToSave, resolveOverride);
+      if (resolved) {
+        candidate = {
+          ...base,
+          shares: resolved.shares,
+          priceAtEntry: resolved.priceAtEntry,
+          amount: null,
+          currency: null,
+          price: touched ? null : (editingTx.price ?? null),
+        };
+      } else {
+        const overridePriceOut = touched
+          ? (priceVal ?? null)
+          : (editingTx.price ?? null);
+        candidate = {
+          ...base,
+          shares: null,
+          priceAtEntry: null,
+          amount: numAmount,
+          currency: displayCurrency,
+          price: overridePriceOut,
+        };
       }
     }
+    const sanitized = sanitizeTx(candidate);
+    if (!sanitized.ok) { setEditError(sanitized.error || 'Invalid transaction'); return; }
+    const cleanTx = sanitized.tx;
+    const moving = !!(sourcePid && targetPid && targetPid !== sourcePid && vaultRef.current);
+    if (vaultRef.current) {
+      if (moving && !vaultRef.current.portfolios.some((p) => p.id === targetPid)) {
+        setEditError('Target portfolio was not found');
+        return;
+      }
+      const nextVault = JSON.parse(JSON.stringify(vaultRef.current));
+      const srcP = nextVault.portfolios.find((p) => p.id === sourcePid);
+      const tgtP = moving ? nextVault.portfolios.find((p) => p.id === targetPid) : srcP;
+      if (!srcP || !tgtP) { setEditError('Portfolio was not found'); return; }
+      const nowIso = new Date().toISOString();
+      if (moving) {
+        const sourceAsset = srcP.assets.find((a) => a.ticker === editingTx.ticker) || null;
+        srcP.transactions = srcP.transactions.filter((t) => t.id !== editingTx.id);
+        if (!srcP.transactions.some((t) => t.ticker === editingTx.ticker)) {
+          srcP.assets = srcP.assets.filter((a) => a.ticker !== editingTx.ticker);
+        }
+        if (!tgtP.assets.some((a) => a.ticker === editingTx.ticker)) {
+          const fallback = editingTx.ticker === CASH_TICKER
+            ? { ticker: CASH_TICKER, name: 'Bank Account', color: '#6366f1', hidden: false }
+            : { ticker: editingTx.ticker, name: editingTx.ticker, color: COLORS[0], hidden: false };
+          tgtP.assets.push(sourceAsset ? { ...sourceAsset, hidden: sourceAsset.hidden === true } : fallback);
+        }
+        tgtP.transactions.push(cleanTx);
+        const touchedP = new Set([srcP.id, tgtP.id]);
+        nextVault.portfolios.forEach((p) => { if (touchedP.has(p.id)) p.updatedAt = nowIso; });
+      } else {
+        const idx = srcP.transactions.findIndex((t) => t.id === editingTx.id);
+        if (idx < 0) { setEditError('Transaction was not found'); return; }
+        srcP.transactions[idx] = cleanTx;
+        srcP.updatedAt = nowIso;
+      }
+      const res = validateVault(nextVault);
+      if (!res.ok) { setEditError(res.error || 'Invalid vault update'); return; }
+      vaultRef.current = res.vault;
+      // React transaction state
+      if (moving) {
+        if (checkedIdsRef.current.has(targetPid)) {
+          setTransactions((prev) => prev.map((tx) => tx.id === editingTx.id ? { ...cleanTx, portfolioId: targetPid } : tx));
+        } else {
+          setTransactions((prev) => prev.filter((tx) => tx.id !== editingTx.id));
+        }
+        const hidden = new Set();
+        res.vault.portfolios.forEach((p) => {
+          if (!checkedIdsRef.current.has(p.id)) return;
+          p.assets.forEach((a) => { if (a.hidden) hidden.add(a.ticker); });
+        });
+        setHiddenAssets(hidden);
+      } else {
+        setTransactions((prev) => prev.map((tx) => tx.id === editingTx.id ? { ...cleanTx, portfolioId: targetPid } : tx));
+      }
+      markDirty();
+    } else {
+      let editIdx = transactions.findIndex((tx) => tx === editingTx);
+      if (editIdx < 0) editIdx = transactions.findIndex((tx) => tx.id === editingTx.id);
+      const nextTxs = transactions.map((tx, i) => (i === editIdx ? cleanTx : tx));
+      guestStateRef.current = { ...guestStateRef.current, transactions: nextTxs };
+      armGuestWriteIfAllowed();
+      setTransactions(nextTxs);
+    }
+    setEditError(null);
     closeModal();
-  }, [editingTx, modalAmount, modalDate, modalPrice, closeModal, resolveShares, modalPortfolioId, portfolioId, selectedAssets, checkedPortfolioIds]);
+  }, [editingTx, modalAmount, modalDate, modalPrice, modalShares, modalInputMode, priceTouched, modalPortfolioId, portfolioId, selectedAssets, checkedPortfolioIds, displayCurrency, resolveShares, closeModal, markDirty, transactions, armGuestWriteIfAllowed]);
 
   // ─── Transaction actions ───────────────────────────────────────────────────
+
+  // Persist new transactions into vault (signed-in) or guest refs. React state is updated by caller.
+  const persistAddedTransactions = useCallback((entries, targetPid = null) => {
+    if (!Array.isArray(entries) || entries.length === 0) return { ok: false, error: 'No transactions' };
+    const clean = [];
+    for (const e of entries) {
+      const r = sanitizeTx(e.tx);
+      if (!r.ok) return { ok: false, error: r.error || 'Invalid transaction' };
+      clean.push({ ...e, tx: r.tx });
+    }
+    if (vaultRef.current) {
+      const pid = targetPid || activePidRef.current || portfolioId;
+      if (!pid) return { ok: false, error: 'Choose a portfolio first' };
+      const nextVault = JSON.parse(JSON.stringify(vaultRef.current));
+      const pf = nextVault.portfolios.find((x) => x.id === pid);
+      if (!pf) return { ok: false, error: 'Portfolio was not found' };
+      const nowIso = new Date().toISOString();
+      const out = [];
+      for (const e of clean) {
+        if (!pf.assets.some((a) => a.ticker === e.tx.ticker)) {
+          const fallback = e.tx.ticker === CASH_TICKER
+            ? { ticker: CASH_TICKER, name: 'Bank Account', color: '#6366f1', hidden: false }
+            : { ticker: e.tx.ticker, name: e.name || e.tx.ticker, color: e.color || COLORS[0], hidden: false };
+          pf.assets.push(fallback);
+        }
+        pf.transactions.push(e.tx);
+        out.push({ ...e.tx, portfolioId: pid });
+      }
+      pf.updatedAt = nowIso;
+      const res = validateVault(nextVault);
+      if (!res.ok) return { ok: false, error: res.error || 'Invalid vault update' };
+      vaultRef.current = res.vault;
+      markDirty();
+      return { ok: true, txs: out, pid };
+    }
+    if (authPhaseRef.current !== 'guest') return { ok: false, error: 'Vault is locked' };
+    armGuestWriteIfAllowed();
+    const gs = guestStateRef.current;
+    const nextAssets = { ...gs.selectedAssets };
+    const out = [];
+    for (const e of clean) {
+      if (!nextAssets[e.tx.ticker]) {
+        nextAssets[e.tx.ticker] = e.tx.ticker === CASH_TICKER
+          ? { name: 'Bank Account', color: '#6366f1' }
+          : { name: e.name || e.tx.ticker, color: e.color || COLORS[0] };
+      }
+      out.push(e.tx);
+    }
+    guestStateRef.current = {
+      ...gs,
+      transactions: [...gs.transactions, ...out],
+      selectedAssets: nextAssets,
+    };
+    return { ok: true, txs: out, pid: null };
+  }, [activePidRef, portfolioId, markDirty, armGuestWriteIfAllowed]);
 
   const addBuy = useCallback((symbol, name) => {
     const ticker = symbol.toUpperCase();
     const color = selectedAssets[ticker]?.color || COLORS[colorIdx.current % COLORS.length];
+    const validAmount = (typeof modalAmount === 'number' && !isNaN(modalAmount) && isFinite(modalAmount) && modalAmount > 0)
+      ? modalAmount : DEFAULT_AMOUNT;
+    let rawTx;
+    const sharesNum = Number(modalShares);
+    const priceToSave = modalPrice ?? null;
+    if (modalInputMode === 'shares') {
+      if (modalShares === '' || modalShares == null || !Number.isFinite(sharesNum) || sharesNum <= 0) {
+        setEditError('Enter a valid number of shares');
+        return false;
+      }
+      if (priceToSave == null || priceToSave === '' || !Number.isFinite(Number(priceToSave)) || Number(priceToSave) < 0) {
+        setEditError('Enter a valid price');
+        return false;
+      }
+      rawTx = { id: genId(), ticker, type: 'buy', shares: sharesNum, priceAtEntry: Number(priceToSave), date: modalDate };
+    } else {
+      const priceOverride = priceTouched ? priceToSave : null;
+      const resolved = resolveShares(ticker, validAmount, modalDate, priceOverride);
+      rawTx = resolved
+        ? { id: genId(), ticker, type: 'buy', shares: resolved.shares, priceAtEntry: resolved.priceAtEntry, date: modalDate }
+        : { id: genId(), ticker, type: 'buy', amount: validAmount, date: modalDate, currency: displayCurrency };
+      if (priceOverride != null && !resolved) rawTx.price = priceOverride;
+    }
+    const res = persistAddedTransactions([{ ticker, name, color, tx: rawTx }], modalPortfolioId || portfolioId);
+    if (!res.ok) { setEditError(res.error || 'Could not add transaction'); return false; }
     if (!selectedAssets[ticker]) {
       colorIdx.current++;
       setSelectedAssets((prev) => ({ ...prev, [ticker]: { name, color } }));
     }
-    const validAmount = (typeof modalAmount === 'number' && !isNaN(modalAmount) && isFinite(modalAmount) && modalAmount > 0) 
-      ? modalAmount 
-      : DEFAULT_AMOUNT;
-    let tx;
-    const sharesNum = Number(modalShares);
-    if (modalInputMode === 'shares' && sharesNum > 0 && modalPrice > 0) {
-      // Shares mode: use the exact share count the user entered
-      tx = { id: genId(), ticker, type: 'buy', shares: sharesNum, priceAtEntry: modalPrice, date: modalDate };
-    } else {
-      const resolved = resolveShares(ticker, validAmount, modalDate, modalPrice || null);
-      tx = resolved
-        ? { id: genId(), ticker, type: 'buy', shares: resolved.shares, priceAtEntry: resolved.priceAtEntry, date: modalDate }
-        : { id: genId(), ticker, type: 'buy', amount: validAmount, date: modalDate, currency: displayCurrency };
-      if (modalPrice && !resolved) tx.price = modalPrice;
-    }
-    setTransactions((prev) => [...prev, tx]);
-    const pid = modalPortfolioId || portfolioId;
-    if (supabase && pid) {
-      upsertAsset(supabase, pid, { ticker, name, color });
-      insertTransaction(supabase, pid, tx);
-    }
-  }, [modalAmount, modalDate, modalPrice, modalShares, modalInputMode, selectedAssets, displayCurrency, resolveShares, portfolioId, modalPortfolioId]);
+    setEditError(null);
+    setTransactions((prev) => [...prev, res.txs[0]]);
+    return true;
+  }, [modalAmount, modalDate, modalPrice, priceTouched, modalShares, modalInputMode, selectedAssets, displayCurrency, resolveShares, portfolioId, modalPortfolioId, persistAddedTransactions]);
 
   const addSell = useCallback((ticker) => {
-    const validAmount = (typeof modalAmount === 'number' && !isNaN(modalAmount) && isFinite(modalAmount) && modalAmount > 0) 
-      ? modalAmount 
-      : DEFAULT_AMOUNT;
-    let tx;
+    const validAmount = (typeof modalAmount === 'number' && !isNaN(modalAmount) && isFinite(modalAmount) && modalAmount > 0)
+      ? modalAmount : DEFAULT_AMOUNT;
+    let rawTx;
     const sharesNum = Number(modalShares);
-    if (modalInputMode === 'shares' && sharesNum > 0 && modalPrice > 0) {
-      tx = { id: genId(), ticker, type: 'sell', shares: sharesNum, priceAtEntry: modalPrice, date: modalDate };
+    const priceToSave = modalPrice ?? null;
+    if (modalInputMode === 'shares') {
+      if (modalShares === '' || modalShares == null || !Number.isFinite(sharesNum) || sharesNum <= 0) {
+        setEditError('Enter a valid number of shares');
+        return false;
+      }
+      if (priceToSave == null || priceToSave === '' || !Number.isFinite(Number(priceToSave)) || Number(priceToSave) < 0) {
+        setEditError('Enter a valid price');
+        return false;
+      }
+      rawTx = { id: genId(), ticker, type: 'sell', shares: sharesNum, priceAtEntry: Number(priceToSave), date: modalDate };
     } else {
-      const resolved = resolveShares(ticker, validAmount, modalDate, modalPrice || null);
-      tx = resolved
+      const priceOverride = priceTouched ? priceToSave : null;
+      const resolved = resolveShares(ticker, validAmount, modalDate, priceOverride);
+      rawTx = resolved
         ? { id: genId(), ticker, type: 'sell', shares: resolved.shares, priceAtEntry: resolved.priceAtEntry, date: modalDate }
         : { id: genId(), ticker, type: 'sell', amount: validAmount, date: modalDate, currency: displayCurrency };
-      if (modalPrice && !resolved) tx.price = modalPrice;
+      if (priceOverride != null && !resolved) rawTx.price = priceOverride;
     }
-    setTransactions((prev) => [...prev, tx]);
-    const pid = modalPortfolioId || portfolioId;
-    if (supabase && pid) insertTransaction(supabase, pid, tx);
-  }, [modalAmount, modalDate, modalPrice, modalShares, modalInputMode, displayCurrency, resolveShares, portfolioId, modalPortfolioId]);
+    const res = persistAddedTransactions([{ ticker, name: selectedAssets[ticker]?.name || ticker, color: selectedAssets[ticker]?.color || COLORS[0], tx: rawTx }], modalPortfolioId || portfolioId);
+    if (!res.ok) { setEditError(res.error || 'Could not add transaction'); return false; }
+    setEditError(null);
+    setTransactions((prev) => [...prev, res.txs[0]]);
+    return true;
+  }, [modalAmount, modalDate, modalPrice, priceTouched, modalShares, modalInputMode, displayCurrency, resolveShares, portfolioId, modalPortfolioId, selectedAssets, persistAddedTransactions]);
 
   const addCashTx = useCallback((type) => {
-    const pid = modalPortfolioId || portfolioId;
-    if (!selectedAssets[CASH_TICKER]) {
-      setSelectedAssets((prev) => ({ ...prev, [CASH_TICKER]: { name: 'Bank Account', color: '#6366f1' } }));
-      if (supabase && pid) upsertAsset(supabase, pid, { ticker: CASH_TICKER, name: 'Bank Account', color: '#6366f1' });
-    }
     const validAmount = (typeof modalAmount === 'number' && !isNaN(modalAmount) && isFinite(modalAmount) && modalAmount > 0)
-      ? modalAmount
-      : DEFAULT_AMOUNT;
-    const tx = { id: genId(), ticker: CASH_TICKER, type, amount: validAmount, date: modalDate, currency: displayCurrency };
-    setTransactions((prev) => [...prev, tx]);
-    if (supabase && pid) insertTransaction(supabase, pid, tx);
-  }, [modalAmount, modalDate, selectedAssets, displayCurrency, portfolioId, modalPortfolioId]);
+      ? modalAmount : DEFAULT_AMOUNT;
+    const rawTx = { id: genId(), ticker: CASH_TICKER, type, amount: validAmount, date: modalDate, currency: displayCurrency };
+    const res = persistAddedTransactions([{ ticker: CASH_TICKER, name: 'Bank Account', color: '#6366f1', tx: rawTx }], modalPortfolioId || portfolioId);
+    if (!res.ok) { setUiNotice(res.error || 'Could not add transaction'); return; }
+    if (!selectedAssets[CASH_TICKER]) setSelectedAssets((prev) => ({ ...prev, [CASH_TICKER]: { name: 'Bank Account', color: '#6366f1' } }));
+    setTransactions((prev) => [...prev, res.txs[0]]);
+  }, [modalAmount, modalDate, selectedAssets, displayCurrency, portfolioId, modalPortfolioId, persistAddedTransactions]);
 
   // ─── Quick Add (AI)
 
   const handleQuickAdd = useCallback(async () => {
-    console.log('handleQuickAdd called, supabase:', supabase, 'user:', user);
+    const epoch = epochRef.current;
     if (!supabase) {
       // Fallback to local parser if Supabase not configured
       const parsed = parseNaturalTx(quickAddText);
@@ -918,12 +4195,9 @@ const App = () => {
               setSelectedAssets((prev) => ({ ...prev, [CASH_TICKER]: { name: 'Bank Account', color } }));
             }
             const tx = { id: genId(), ...resolved };
-            setTransactions((prev) => [...prev, tx]);
-            const pid = modalPortfolioId || portfolioId;
-            if (supabase && pid) {
-              upsertAsset(supabase, pid, { ticker: CASH_TICKER, name: 'Bank Account', color });
-              insertTransaction(supabase, pid, tx);
-            }
+            const pr = persistAddedTransactions([{ ticker: CASH_TICKER, name: 'Bank Account', color, tx }], modalPortfolioId || portfolioId);
+            if (!pr.ok) { setQuickAddStatus('error:' + (pr.error || 'Invalid transaction')); setTimeout(() => setQuickAddStatus(null), 3000); return; }
+            setTransactions((prev) => [...prev, pr.txs[0]]);
             setQuickAddText('');
             setQuickAddStatus(null);
           }
@@ -948,6 +4222,7 @@ const App = () => {
         }
         if (!ticker) {
           const results = await searchTickers(parsed.asset);
+          if (epoch !== epochRef.current) return;
           if (results.length === 0) {
             setQuickAddStatus(`error:No asset found for "${parsed.asset}"`);
             setTimeout(() => setQuickAddStatus(null), 3000);
@@ -978,12 +4253,9 @@ const App = () => {
             setSelectedAssets((prev) => ({ ...prev, [ticker]: { name: matchName, color } }));
           }
           const tx = { id: genId(), ...resolved };
-          setTransactions((prev) => [...prev, tx]);
-          const pid = modalPortfolioId || portfolioId;
-          if (supabase && pid) {
-            upsertAsset(supabase, pid, { ticker, name: matchName, color });
-            insertTransaction(supabase, pid, tx);
-          }
+          const pr = persistAddedTransactions([{ ticker, name: matchName, color, tx }], modalPortfolioId || portfolioId);
+          if (!pr.ok) { setQuickAddStatus('error:' + (pr.error || 'Invalid transaction')); setTimeout(() => setQuickAddStatus(null), 3000); return; }
+          setTransactions((prev) => [...prev, pr.txs[0]]);
           setQuickAddText('');
           setQuickAddStatus(null);
         }
@@ -1007,19 +4279,13 @@ const App = () => {
         };
       }
 
-      console.log('Invoking parse-transaction with:', { prompt: quickAddText, currentDate: TODAY, portfolio });
-      
-      const { data, error } = await supabase.functions.invoke('parse-transaction', {
-        body: {
-          prompt: quickAddText,
-          currentDate: TODAY,
-          portfolio,
-        },
+      const data = await invokeAi('parse-transaction', {
+        prompt: quickAddText,
+        currentDate: TODAY,
+        portfolio,
       });
+      if (epoch !== epochRef.current) return;
 
-      console.log('Edge Function response:', { data, error });
-
-      if (error) throw error;
       if (data.error) throw new Error(data.error);
 
       const parsed = data;
@@ -1050,6 +4316,7 @@ const App = () => {
       // Fall back to Yahoo search
       if (!ticker) {
         const results = await searchTickers(parsed.asset);
+        if (epoch !== epochRef.current) return;
         if (results.length === 0) {
           setQuickAddStatus(`error:No asset found for "${parsed.asset}"`);
           setTimeout(() => setQuickAddStatus(null), 3000);
@@ -1101,16 +4368,14 @@ const App = () => {
           setSelectedAssets((prev) => ({ ...prev, [ticker]: { name: matchName, color } }));
         }
         const tx = { id: genId(), ...resolved };
-        setTransactions((prev) => [...prev, tx]);
-        const pid = modalPortfolioId || portfolioId;
-        if (supabase && pid) {
-          upsertAsset(supabase, pid, { ticker, name: matchName, color });
-          insertTransaction(supabase, pid, tx);
-        }
+        const pr = persistAddedTransactions([{ ticker, name: matchName, color, tx }], modalPortfolioId || portfolioId);
+        if (!pr.ok) { setQuickAddStatus('error:' + (pr.error || 'Invalid transaction')); setTimeout(() => setQuickAddStatus(null), 3000); return; }
+        setTransactions((prev) => [...prev, pr.txs[0]]);
         setQuickAddText('');
         setQuickAddStatus(null);
       }
     } catch (error) {
+      if (epoch !== epochRef.current) return;
       console.error('AI parsing error:', error);
       setQuickAddStatus(`error:${error.message || 'Could not understand. Please try again.'}`);
       setTimeout(() => setQuickAddStatus(null), 3000);
@@ -1126,15 +4391,12 @@ const App = () => {
       setSelectedAssets((prev) => ({ ...prev, [ticker]: { name, color } }));
     }
     const tx = { id: genId(), ticker, ...rest };
-    setTransactions((prev) => [...prev, tx]);
-    const pid = modalPortfolioId || portfolioId;
-    if (supabase && pid) {
-      upsertAsset(supabase, pid, { ticker, name, color });
-      insertTransaction(supabase, pid, tx);
-    }
+    const pr = persistAddedTransactions([{ ticker, name, color, tx }], modalPortfolioId || portfolioId);
+    if (!pr.ok) { setQuickAddStatus('error:' + (pr.error || 'Invalid transaction')); setTimeout(() => setQuickAddStatus(null), 3000); return; }
+    setTransactions((prev) => [...prev, pr.txs[0]]);
     setQuickAddText('');
     setQuickAddPreview(null);
-  }, [quickAddPreview, selectedAssets, portfolioId, modalPortfolioId]);
+  }, [quickAddPreview, selectedAssets, portfolioId, modalPortfolioId, persistAddedTransactions]);
 
   // ─── Import / Export ─────────────────────────────────────────────────────
 
@@ -1159,13 +4421,15 @@ const App = () => {
       const ticker = (cols[hasHeader ? tickerIdx : 1] || '').toUpperCase();
       const name = hasHeader && nameIdx >= 0 ? cols[nameIdx] : '';
       const action = (cols[hasHeader ? actionIdx : 2] || '').toLowerCase();
-      // Support both "Quantity" (unified) and legacy "Amount"/"Shares" columns
-      const qty = parseFloat(cols[hasHeader ? amountIdx : 3]);
-      const shares = hasHeader && sharesIdx >= 0 ? parseFloat(cols[sharesIdx]) : NaN;
-      const price = hasHeader && priceIdx >= 0 ? parseFloat(cols[priceIdx]) : NaN;
+      const qtyRaw = cols[hasHeader ? amountIdx : 3];
+      const qty = Number(qtyRaw);
+      const sharesRaw = hasHeader && sharesIdx >= 0 ? cols[sharesIdx] : '';
+      const sharesNum = sharesRaw !== '' ? Number(sharesRaw) : NaN;
+      const priceRaw = hasHeader && priceIdx >= 0 ? cols[priceIdx] : '';
+      const priceNum = priceRaw !== '' ? Number(priceRaw) : NaN;
       const isCashAction = action === 'deposit' || action === 'withdraw';
-      const amount = !isNaN(shares) && shares > 0 ? shares : qty;
-      if (date && (isCashAction || (ticker && (action === 'buy' || action === 'sell'))) && amount > 0) {
+      const amount = Number.isFinite(sharesNum) && sharesNum > 0 ? sharesNum : qty;
+      if (date && (isCashAction || (ticker && (action === 'buy' || action === 'sell')))) {
         const currency = hasHeader && currencyIdx >= 0 ? cols[currencyIdx] : '';
         const row = {
           date,
@@ -1173,91 +4437,128 @@ const App = () => {
           name: isCashAction ? 'Bank Account' : (name || ticker),
           type: action,
           amount,
-          isShares: !isCashAction, // stock rows are share counts, cash rows are currency amounts
+          isShares: !isCashAction,
+          sourceRow: i + 1,
         };
         if (currency) row.currency = currency;
-        if (!isNaN(price) && price > 0) row.price = price;
+        if (priceRaw !== '' && Number.isFinite(priceNum) && priceNum >= 0) row.price = priceNum;
         rows.push(row);
       }
     }
     return rows;
   }, []);
 
-  const importParsed = useMemo(() => parseImportData(importText), [importText, parseImportData]);
+  const normalizeImportRows = useCallback((rawRows) => {
+    const rows = [];
+    const errors = [];
+    (rawRows || []).forEach((raw, idx) => {
+      const label = raw.sourceRow || idx + 1;
+      if (!isPlainObj(raw)) { errors.push({ index: label, error: 'Invalid row' }); return; }
+      const rawType = String(raw.type || raw.action || '').toLowerCase().trim();
+      const type = rawType;
+      if (!['buy', 'sell', 'deposit', 'withdraw'].includes(type)) { errors.push({ index: label, error: 'Invalid action' }); return; }
+      const date = coerceLegacyDate(raw.date);
+      const isCash = type === 'deposit' || type === 'withdraw';
+      let amount = Number(raw.amount);
+      let effectiveType = type;
+      if (!Number.isFinite(amount) || amount === 0) { errors.push({ index: label, error: 'Invalid amount' }); return; }
+      if (isCash && amount < 0) { amount = Math.abs(amount); effectiveType = type === 'deposit' ? 'withdraw' : 'deposit'; }
+      if (amount < 0) { errors.push({ index: label, error: 'Invalid amount' }); return; }
+      const pRaw = raw.price;
+      const pNum = pRaw == null || pRaw === '' ? null : Number(pRaw);
+      const price = pNum != null && Number.isFinite(pNum) && pNum >= 0 ? pNum : null;
+      let tx;
+      let ticker;
+      let name;
+      if (isCash) {
+        ticker = CASH_TICKER;
+        name = 'Bank Account';
+        const currency = typeof raw.currency === 'string' && raw.currency.trim() ? raw.currency.trim() : displayCurrency;
+        const cand = { id: genId(), ticker, type: effectiveType, amount, date, currency };
+        if (price != null) cand.price = price;
+        const sr = sanitizeTx(cand);
+        if (!sr.ok) { errors.push({ index: label, error: sr.error || 'Invalid transaction' }); return; }
+        tx = sr.tx;
+      } else {
+        ticker = String(raw.ticker || '').trim().toUpperCase();
+        if (!ticker) { errors.push({ index: label, error: 'Missing ticker' }); return; }
+        name = typeof raw.name === 'string' && raw.name.trim() ? raw.name.trim() : ticker;
+        let cand;
+        const sharesVal = raw.isShares === true ? Number(raw.amount)
+          : (raw.shares != null && raw.shares !== '' ? Number(raw.shares) : null);
+        if (sharesVal != null) {
+          let entryPrice = price;
+          if (entryPrice == null) {
+            const cached = livePriceCacheRef.current?.[ticker]?.findLast?.((p) => p.date <= date);
+            entryPrice = Number.isFinite(cached?.price) && cached.price > 0 ? cached.price : 0;
+          }
+          cand = { id: genId(), ticker, type, shares: sharesVal, priceAtEntry: entryPrice, date };
+        } else {
+          const resolved = resolveShares(ticker, amount, date, price);
+          if (resolved) {
+            cand = { id: genId(), ticker, type, shares: resolved.shares, priceAtEntry: resolved.priceAtEntry, date };
+          } else {
+            cand = { id: genId(), ticker, type, amount, date, currency: displayCurrency };
+            if (price != null) cand.price = price;
+          }
+        }
+        const sr = sanitizeTx(cand);
+        if (!sr.ok) { errors.push({ index: label, error: sr.error || 'Invalid transaction' }); return; }
+        tx = sr.tx;
+      }
+      rows.push({ ticker, name, type: effectiveType, amount, date, price, currency: tx.currency || raw.currency || displayCurrency, tx, sourceRow: label });
+    });
+    return { rows, errors };
+  }, [displayCurrency, resolveShares]);
+
+  const parsedCsv = useMemo(() => normalizeImportRows(parseImportData(importText)), [importText, parseImportData, normalizeImportRows]);
+  const parsedAi = useMemo(() => (aiImportRows ? normalizeImportRows(aiImportRows) : null), [aiImportRows, normalizeImportRows]);
+  const importParsed = parsedAi ? parsedAi.rows : parsedCsv.rows;
+  const importErrors = parsedAi ? parsedAi.errors : parsedCsv.errors;
 
   const confirmImport = useCallback(() => {
-    const rows = aiImportRows ?? importParsed;
-    if (rows.length === 0) return;
-
-    // Consolidate mode: collapse all rows into a single net _CASH transaction
-    if (importConsolidate && aiImportRows?.length > 0) {
-      const net = rows.reduce((s, r) => s + (r.type === 'deposit' ? r.amount : -r.amount), 0);
-      const latestDate = rows.reduce((d, r) => (r.date > d ? r.date : d), rows[0].date);
-      const currency = rows[0].currency || displayCurrency;
-      const type = net >= 0 ? 'deposit' : 'withdraw';
-      const amount = Math.abs(net);
-      if (!selectedAssets[CASH_TICKER]) {
-        setSelectedAssets((prev) => ({ ...prev, [CASH_TICKER]: { name: 'Bank Account', color: '#6366f1' } }));
-      }
-      const tx = { id: genId(), ticker: CASH_TICKER, type, amount, date: latestDate, currency };
-      setTransactions((prev) => [...prev, tx]);
-      const pid = modalPortfolioId || portfolioId;
-      if (supabase && pid) {
-        upsertAsset(supabase, pid, { ticker: CASH_TICKER, name: 'Bank Account', color: '#6366f1' });
-        insertTransaction(supabase, pid, tx);
-      }
-      setImportText('');
-      setAiImportRows(null);
-      setImportAiStatus(null);
-      setImportConsolidate(false);
-      setModalMode(null);
+    const validRows = (aiImportRows ? parsedAi?.rows : parsedCsv.rows) || [];
+    if (validRows.length === 0) {
+      if (importErrors.length > 0) setUiNotice('No valid rows to import');
       return;
     }
-
+    if (importConsolidate && aiImportRows?.length > 0) {
+      const net = validRows.reduce((sum, r) => sum + (r.type === 'deposit' ? r.amount : -r.amount), 0);
+      if (net === 0) {
+        setUiNotice('Net amount is zero');
+        return;
+      }
+      const depositRows = validRows.filter((r) => r.type === 'deposit');
+      const withdrawRows = validRows.filter((r) => r.type === 'withdraw');
+      const latestDate = validRows.reduce((d, r) => (r.date > d ? r.date : d), validRows[0].date);
+      const currency = validRows[0].currency || displayCurrency;
+      const type = net > 0 ? 'deposit' : 'withdraw';
+      const amount = Math.abs(net);
+      const cand = sanitizeTx({ id: genId(), ticker: CASH_TICKER, type, amount, date: latestDate, currency });
+      if (!cand.ok) { setUiNotice(cand.error || 'Invalid transaction'); return; }
+      const res = persistAddedTransactions([{ ticker: CASH_TICKER, name: 'Bank Account', color: '#6366f1', tx: cand.tx }], modalPortfolioId || portfolioId);
+      if (!res.ok) { setUiNotice(res.error || 'Could not import'); return; }
+      if (!selectedAssets[CASH_TICKER]) setSelectedAssets((prev) => ({ ...prev, [CASH_TICKER]: { name: 'Bank Account', color: '#6366f1' } }));
+      setTransactions((prev) => [...prev, ...res.txs]);
+      setImportText(''); setAiImportRows(null); setImportAiStatus(null); setImportConsolidate(false); setModalMode(null);
+      return;
+    }
+    const entries = [];
     const newAssets = { ...selectedAssets };
-    const newTxs = [];
-    rows.forEach((row) => {
+    validRows.forEach((row) => {
       if (!newAssets[row.ticker]) {
         const color = row.ticker === CASH_TICKER ? '#6366f1' : COLORS[colorIdx.current % COLORS.length];
         newAssets[row.ticker] = { name: row.name, color };
         if (row.ticker !== CASH_TICKER) colorIdx.current++;
       }
-      if (row.ticker !== CASH_TICKER) {
-        if (row.isShares) {
-          // Import has share count directly — look up entry price from cache
-          const cache = livePriceCacheRef.current;
-          const entryPrice = row.price || cache?.[row.ticker]?.findLast(p => p.date <= row.date)?.price;
-          newTxs.push({ id: genId(), ticker: row.ticker, type: row.type, shares: row.amount, priceAtEntry: entryPrice || 0, date: row.date });
-        } else {
-          // Legacy import with monetary amount — resolve to shares
-          const resolved = resolveShares(row.ticker, row.amount, row.date, row.price || null);
-          if (resolved) {
-            newTxs.push({ id: genId(), ticker: row.ticker, type: row.type, shares: resolved.shares, priceAtEntry: resolved.priceAtEntry, date: row.date });
-          } else {
-            const importedTx = { id: genId(), ticker: row.ticker, type: row.type, amount: row.amount, date: row.date, currency: displayCurrency };
-            if (row.price) importedTx.price = row.price;
-            newTxs.push(importedTx);
-          }
-        }
-      } else {
-        newTxs.push({ id: genId(), ticker: row.ticker, type: row.type, amount: row.amount, date: row.date, currency: row.currency || displayCurrency });
-      }
+      entries.push({ ticker: row.ticker, name: row.name, color: newAssets[row.ticker].color, tx: row.tx });
     });
+    const res = persistAddedTransactions(entries, modalPortfolioId || portfolioId);
+    if (!res.ok) { setUiNotice(res.error || 'Could not import'); return; }
     setSelectedAssets(newAssets);
-    setTransactions((prev) => [...prev, ...newTxs]);
-    const pid = modalPortfolioId || portfolioId;
-    if (supabase && pid) {
-      Object.entries(newAssets).forEach(([ticker, { name, color }]) => {
-        upsertAsset(supabase, pid, { ticker, name, color });
-      });
-      bulkInsertTransactions(supabase, pid, newTxs);
-    }
-    setImportText('');
-    setAiImportRows(null);
-    setImportAiStatus(null);
-    setImportConsolidate(false);
-    setModalMode(null);
-  }, [aiImportRows, importParsed, importConsolidate, selectedAssets, displayCurrency, resolveShares, portfolioId, modalPortfolioId]);
+    setTransactions((prev) => [...prev, ...res.txs]);
+    setImportText(''); setAiImportRows(null); setImportAiStatus(null); setImportConsolidate(false); setModalMode(null);
+  }, [aiImportRows, parsedAi, parsedCsv, importErrors, importConsolidate, selectedAssets, displayCurrency, persistAddedTransactions, portfolioId, modalPortfolioId, setUiNotice]);
 
   const exportCSV = useCallback(() => {
     const headers = 'Date,Asset,Name,Action,Quantity,Currency';
@@ -1282,6 +4583,7 @@ const App = () => {
   }, [transactions, selectedAssets, assetCurrencies]);
 
   const handleAiFileImport = useCallback(async (file) => {
+    const epoch = epochRef.current;
     setAiImportRows(null);
     setImportAiStatus('loading');
     try {
@@ -1313,15 +4615,16 @@ const App = () => {
         payload = { type: 'text', content: text, currentDate: TODAY };
       }
 
+      if (!supabase) throw new Error('Could not parse file');
       const { data, error } = await supabase.functions.invoke('parse-statement', { body: payload });
-      if (error) throw new Error(error.message);
+      if (epoch !== epochRef.current) return;
+      if (error) throw new Error(error.message || 'Could not parse file');
       if (!data?.transactions?.length) throw new Error('No transactions found in this file');
 
       setAiImportRows(data.transactions);
       setImportAiStatus(null);
     } catch (err) {
-      console.error('AI file import error:', err);
-      setImportAiStatus(`error:${err.message || 'Could not parse file'}`);
+      if (epoch === epochRef.current) setImportAiStatus(`error:${err.message || 'Could not parse file'}`);
     }
   }, []);
 
@@ -1330,25 +4633,23 @@ const App = () => {
     if (!file) return;
     const isAiFile = file.type.startsWith('image/') || file.type === 'application/pdf';
     if (isAiFile) {
-      if (!user) {
-        setImportAiStatus('error:Sign in to use AI file import for PDFs and images');
-        return;
-      }
       handleAiFileImport(file);
       return;
     }
     // Plain text / CSV path
     setAiImportRows(null);
     setImportAiStatus(null);
+    const epoch = epochRef.current;
     const reader = new FileReader();
-    reader.onload = (ev) => setImportText(ev.target.result);
+    reader.onload = (ev) => { if (epoch === epochRef.current) setImportText(ev.target.result); };
     reader.readAsText(file);
-  }, [user, handleAiFileImport]);
+  }, [handleAiFileImport]);
 
   // ─── AI Insights ───────────────────────────────────────────────────────
 
   const generateAIInsights = useCallback(async () => {
-    if (!supabase || stats.length === 0) return;
+    if (stats.length === 0) return;
+    const epoch = epochRef.current;
     
     setIsGeneratingInsights(true);
     setModalMode('insights');
@@ -1394,427 +4695,261 @@ const App = () => {
         bankWithdrawn,
       };
 
-      console.log('Sending request to generate-insights:', requestBody);
+      const data = await invokeAi('generate-insights', requestBody);
+      if (epoch !== epochRef.current) return;
 
-      const { data, error } = await supabase.functions.invoke('generate-insights', {
-        body: requestBody,
-      });
-
-      console.log('Edge Function response:', { data, error });
-
-      if (error) {
-        console.error('Edge Function error:', error);
-        throw error;
-      }
-      
       if (data?.insights) {
         setAiInsights(data.insights);
       } else {
-        console.warn('No insights in response:', data);
         setAiInsights("Unable to generate insights at this time.");
       }
     } catch (error) {
+      if (epoch !== epochRef.current) return;
       console.error('Failed to generate insights:', error);
       setAiInsights("Unable to generate insights at this time. Please try again later.");
     } finally {
-      setIsGeneratingInsights(false);
+      if (epoch === epochRef.current) setIsGeneratingInsights(false);
     }
-  }, [supabase, stats, chartData, transactions, hiddenAssets]);
+  }, [stats, chartData, transactions, hiddenAssets]);
 
-  const removeTx = useCallback((txId) => {
-    // Flush any pending delete to DB before starting a new undo cycle
-    setUndoTimer((prev) => {
-      if (prev) clearTimeout(prev);
-      return null;
-    });
-    setDeletedTx((prev) => {
-      if (prev && supabase) deleteTransaction(supabase, prev.tx.id);
-      return null;
-    });
-    
-    setTransactions((prev) => {
-      const txToDelete = prev.find((tx) => tx.id === txId);
-      if (!txToDelete) return prev;
-      
-      const next = prev.filter((tx) => tx.id !== txId);
-      // Check if this ticker will be completely removed
-      const remaining = new Set(next.map((tx) => tx.ticker));
-      const tickerWillBeRemoved = !remaining.has(txToDelete.ticker);
-      
-      // Store the deleted transaction for undo, including asset info if it will be removed
-      const deletedAsset = tickerWillBeRemoved && selectedAssets[txToDelete.ticker]
-        ? { [txToDelete.ticker]: selectedAssets[txToDelete.ticker] }
-        : null;
-      
-      setDeletedTx({ tx: txToDelete, asset: deletedAsset });
-      
-      // Set new timer to permanently delete after 5 seconds
-      const timer = setTimeout(() => {
-        setDeletedTx((cur) => {
-          if (cur && supabase) deleteTransaction(supabase, cur.tx.id);
-          return null;
-        });
-        setUndoTimer(null);
-      }, 5000);
-      setUndoTimer(timer);
-      
-      // Clean up selectedAssets, fetchedRanges, and DB asset if ticker has no more transactions
-      if (tickerWillBeRemoved) {
-        setSelectedAssets((sa) => {
-          const out = { ...sa };
-          delete out[txToDelete.ticker];
-          delete fetchedRangesRef.current[txToDelete.ticker];
-          return out;
-        });
-        if (supabase && portfolioId) {
-          deleteAsset(supabase, portfolioId, txToDelete.ticker);
-        }
-      }
-      
-      return next;
-    });
-  }, [selectedAssets]);
-  
-  const undoDelete = useCallback(() => {
-    const currentDeleted = deletedTx;
-    if (!currentDeleted) return;
-    
-    // Clear the timer immediately
-    setUndoTimer((timer) => {
-      if (timer) clearTimeout(timer);
-      return null;
-    });
-    
-    // Clear undo state immediately (removes the toast)
-    setDeletedTx(null);
-    
-    // Restore the transaction — no DB delete was fired yet (timer was cleared)
-    setTransactions((txs) => [...txs, currentDeleted.tx]);
-    
-    // Restore asset if it was removed
-    if (currentDeleted.asset) {
-      setSelectedAssets((assets) => ({ ...assets, ...currentDeleted.asset }));
+  const clearPendingUndoState = useCallback(() => {
+    clearTimeout(undoTimerRef.current); undoTimerRef.current = null;
+    undoPendingRef.current = false;
+    deletedTxRef.current = null;
+    setUndoPending(false); setDeletedTx(null); setUndoTimer(null);
+  }, []);
+
+  const commitPendingGuestDelete = useCallback(() => {
+    clearPendingUndoState();
+    if (authPhaseRef.current === 'guest' && guestHydratedRef.current && !guestStoreDamagedRef.current) {
+      persistGuestDocumentNow({}, { mergeUndo: false });
     }
-  }, [deletedTx]);
+  }, [clearPendingUndoState, persistGuestDocumentNow]);
+
+  const removeTx = useCallback((txOrId) => {
+    // Second delete commits the previous pending deletion first.
+    if (undoPendingRef.current) {
+      if (vaultRef.current) commitPendingDeleteToVault({ save: true });
+      else commitPendingGuestDelete();
+    }
+    const txToDeleteRaw = typeof txOrId === 'object' && txOrId !== null
+      ? (transactions.find((tx) => tx === txOrId) || transactions.find((tx) => tx.id === txOrId.id))
+      : transactions.find((tx) => tx.id === txOrId);
+    if (!txToDeleteRaw) return;
+    const isGuestTx = authPhaseRef.current === 'guest' && !vaultRef.current;
+    const txToDelete = isGuestTx
+      ? { ...txToDeleteRaw, id: guestCanonicalTxId(txToDeleteRaw.id, transactions.filter((t) => t !== txToDeleteRaw)) }
+      : txToDeleteRaw;
+    const next = transactions.filter((tx) => tx !== txToDeleteRaw);
+    const tickerWillBeRemoved = !next.some((tx) => tx.ticker === txToDelete.ticker);
+    const deletedAsset = tickerWillBeRemoved && selectedAssets[txToDelete.ticker]
+      ? { [txToDelete.ticker]: selectedAssets[txToDelete.ticker] } : null;
+    const portfolioForTx = txToDelete.portfolioId || activePidRef.current || portfolioId;
+    if (isGuestTx) {
+      armGuestWriteIfAllowed();
+      const gs = guestStateRef.current;
+      const nextAssets = { ...gs.selectedAssets };
+      if (tickerWillBeRemoved) delete nextAssets[txToDelete.ticker];
+      guestStateRef.current = {
+        ...gs,
+        transactions: gs.transactions.filter((t) => t !== txToDeleteRaw),
+        selectedAssets: nextAssets,
+      };
+    }
+    setTransactions(next);
+    if (tickerWillBeRemoved) {
+      setSelectedAssets((sa) => { const out = { ...sa }; delete out[txToDelete.ticker]; return out; });
+      delete fetchedRangesRef.current[txToDelete.ticker];
+    }
+    const pending = { tx: txToDelete, asset: deletedAsset, portfolioId: portfolioForTx };
+    deletedTxRef.current = pending;
+    setDeletedTx(pending);
+    undoPendingRef.current = true;
+    setUndoPending(true);
+    clearTimeout(undoTimerRef.current);
+    const timer = setTimeout(() => {
+      undoTimerRef.current = null;
+      if (!deletedTxRef.current) return;
+      if (vaultRef.current) {
+        commitPendingDeleteToVault({ save: true });
+      } else {
+        commitPendingGuestDelete();
+      }
+    }, UNDO_DELAY_MS);
+    undoTimerRef.current = timer;
+    setUndoTimer(timer);
+  }, [transactions, selectedAssets, portfolioId, commitPendingDeleteToVault, commitPendingGuestDelete, armGuestWriteIfAllowed]);
+
+  const undoDelete = useCallback(() => {
+    const currentDeleted = deletedTxRef.current || deletedTx;
+    if (!currentDeleted) return;
+    clearPendingUndoState();
+    if (authPhaseRef.current === 'guest' && !vaultRef.current) {
+      const gs = guestStateRef.current;
+      const restoredTx = currentDeleted.tx;
+      const nextAssets = currentDeleted.asset ? { ...gs.selectedAssets, ...currentDeleted.asset } : gs.selectedAssets;
+      guestStateRef.current = { ...gs, transactions: gs.transactions.some((t) => t.id === restoredTx.id) ? gs.transactions : [...gs.transactions, restoredTx], selectedAssets: nextAssets };
+      if (guestHydratedRef.current && !guestStoreDamagedRef.current) persistGuestDocumentNow({}, { mergeUndo: false });
+    }
+    setTransactions((txs) => (txs.some((t) => t.id === currentDeleted.tx.id) ? txs : [...txs, currentDeleted.tx]));
+    if (currentDeleted.asset) setSelectedAssets((assets) => ({ ...assets, ...currentDeleted.asset }));
+  }, [deletedTx, clearPendingUndoState, persistGuestDocumentNow]);
 
   const toggleHideAsset = useCallback((ticker) => {
+    const nowHidden = !hiddenAssets.has(ticker);
+    if (vaultRef.current) {
+      const nextVault = JSON.parse(JSON.stringify(vaultRef.current));
+      const nowIso = new Date().toISOString();
+      for (const p of nextVault.portfolios) {
+        if (!checkedIdsRef.current.has(p.id)) continue;
+        let asset = p.assets.find((a) => a.ticker === ticker);
+        if (!asset) {
+          const sa = selectedAssets[ticker];
+          asset = {
+            ticker,
+            name: sa?.name || (ticker === CASH_TICKER ? 'Bank Account' : ticker),
+            color: sa?.color || (ticker === CASH_TICKER ? '#6366f1' : COLORS[0]),
+            hidden: false,
+          };
+          p.assets.push(asset);
+        }
+        asset.hidden = nowHidden;
+        p.updatedAt = nowIso;
+      }
+      const res = validateVault(nextVault);
+      if (!res.ok) { setUiNotice(res.error || 'Could not update hidden asset'); return; }
+      vaultRef.current = res.vault;
+      markDirty();
+    } else if (authPhaseRef.current === 'guest') {
+      armGuestWriteIfAllowed();
+      const gs = guestStateRef.current;
+      const nextHidden = new Set(gs.hiddenAssets);
+      if (nowHidden) nextHidden.add(ticker); else nextHidden.delete(ticker);
+      let nextAssets = gs.selectedAssets;
+      if (nowHidden && !nextAssets[ticker]) {
+        nextAssets = { ...nextAssets, [ticker]: selectedAssets[ticker] || { name: ticker === CASH_TICKER ? 'Bank Account' : ticker, color: ticker === CASH_TICKER ? '#6366f1' : COLORS[0] } };
+        setSelectedAssets(nextAssets);
+      }
+      guestStateRef.current = { ...gs, hiddenAssets: nextHidden, selectedAssets: nextAssets };
+    }
     setHiddenAssets((prev) => {
       const next = new Set(prev);
-      const nowHidden = !next.has(ticker);
       if (nowHidden) next.add(ticker); else next.delete(ticker);
-      if (supabase && portfolioId && selectedAssets[ticker]) {
-        upsertAsset(supabase, portfolioId, { ticker, name: selectedAssets[ticker].name, color: selectedAssets[ticker].color, hidden: nowHidden });
-      }
       return next;
     });
-  }, [portfolioId, selectedAssets]);
+  }, [hiddenAssets, selectedAssets, markDirty, armGuestWriteIfAllowed, setUiNotice]);
 
-  // ─── Persistence ───────────────────────────────────────────────────────────────
+  // ─── Persistence / sync lifecycle / boot ─────────────────────────────────
 
-  // Save to localStorage on every change
-  useEffect(() => {
-    if (isHydratingRef.current) return;
-    if (checkedPortfolioIds.size > 1) return; // skip save in multi-portfolio aggregation mode
-    const key = lsKeyFor(portfolioId);
-    try {
-      // Create clean copies to avoid any circular references
-      const cleanTransactions = transactions.map((tx) => {
-        // Only include primitive values, ensure types are correct
-        const clean = {
-          id: tx.id,
-          ticker: String(tx.ticker || ''),
-          type: String(tx.type || 'buy'),
-          date: String(tx.date || TODAY)
-        };
-        // Shares-based model (stocks)
-        if (tx.shares != null) clean.shares = Number(tx.shares);
-        if (tx.priceAtEntry != null) clean.priceAtEntry = Number(tx.priceAtEntry);
-        // Legacy / cash model
-        if (tx.amount != null) clean.amount = typeof tx.amount === 'number' ? tx.amount : Number(tx.amount) || 0;
-        if (tx.currency) clean.currency = tx.currency;
-        if (tx.price != null && typeof tx.price === 'number') clean.price = tx.price;
-        return clean;
-      });
-      
-      // Safely extract selectedAssets properties
-      const cleanSelectedAssets = {};
-      for (const [key, value] of Object.entries(selectedAssets)) {
-        if (value && typeof value === 'object') {
-          cleanSelectedAssets[String(key)] = {
-            name: String(value.name || ''),
-            color: String(value.color || COLORS[0])
-          };
-        }
-      }
-      
-      const viewStates = { overviewOpen, chartsOpen, summaryOpen, statsOpen, aboutOpen };
-      const dataToSave = {
-        transactions: cleanTransactions,
-        selectedAssets: cleanSelectedAssets,
-        colorIdx: typeof colorIdx.current === 'number' ? colorIdx.current : 0,
-        hiddenAssets: [...hiddenAssets],
-        displayCurrency,
-        viewStates,
-      };
-      
-      localStorage.setItem(key, JSON.stringify(dataToSave));
-    } catch (error) {
-      console.error('Failed to save to localStorage:', error);
-      // Try to save with minimal data as fallback
-      try {
-        const minimalData = {
-          transactions: transactions.map((tx) => ({
-            id: tx.id,
-            ticker: String(tx.ticker),
-            type: String(tx.type),
-            date: String(tx.date),
-            ...(tx.shares != null && { shares: Number(tx.shares) }),
-            ...(tx.priceAtEntry != null && { priceAtEntry: Number(tx.priceAtEntry) }),
-            ...(tx.amount != null && { amount: Number(tx.amount) }),
-            ...(tx.currency && { currency: tx.currency }),
-            ...(tx.price != null && { price: Number(tx.price) })
-          })),
-          selectedAssets: {},
-          colorIdx: 0,
-          hiddenAssets: [...hiddenAssets],
-        };
-        localStorage.setItem(key, JSON.stringify(minimalData));
-      } catch (fallbackError) {
-        console.error('Fallback save also failed:', fallbackError);
-      }
+  const applyCheckedAndRender = useCallback((checkedList, activePid, { savePrefs = true } = {}) => {
+    let checked = [...new Set(checkedList)];
+    const vps = vaultRef.current?.portfolios || [];
+    checked = checked.filter((id) => vps.some((p) => p.id === id));
+    if (checked.length === 0 && vps[0]) checked = [vps[0].id];
+    let active = activePid && checked.includes(activePid) ? activePid : (checked[0] || null);
+    checkedIdsRef.current = new Set(checked);
+    activePidRef.current = active;
+    setCheckedPortfolioIds(new Set(checked));
+    setPortfolioId(active);
+    if (vaultRef.current) hydrateFromVaultDoc(vaultRef.current, checked, active);
+    if (savePrefs) {
+      uiPrefsRef.current = { ...uiPrefsRef.current, checkedPortfolioIds: checked, activePortfolioId: active };
+      if (userIdRef.current) writeUiPrefs(userIdRef.current, uiPrefsRef.current);
     }
-  }, [transactions, selectedAssets, hiddenAssets, displayCurrency, overviewOpen, chartsOpen, summaryOpen, statsOpen, aboutOpen, portfolioId, checkedPortfolioIds]);
+    return { checked, active };
+  }, [hydrateFromVaultDoc]);
 
-  // Debounced view_states sync to profile
-  useEffect(() => {
-    if (!supabase || !user || isHydratingRef.current) return;
-    const t = setTimeout(() => {
-      updateProfile(supabase, user.id, { view_states: { overviewOpen, chartsOpen, summaryOpen, statsOpen, aboutOpen, activePortfolioId: portfolioId, checkedPortfolioIds: [...checkedPortfolioIds] } });
-    }, 2000);
-    return () => clearTimeout(t);
-  }, [overviewOpen, chartsOpen, summaryOpen, statsOpen, aboutOpen, user, portfolioId, checkedPortfolioIds]);
+  const switchPortfolio = useCallback((pid) => {
+    if (!vaultRef.current) return;
+    if (pendingSnapshotRef.current && !dirtyRef.current) { /* keep */ }
+    if (undoPendingRef.current) commitPendingDeleteToVault({ save: true });
+    applyCheckedAndRender([pid], pid);
+    setPortfolioSwitcherOpen(false);
+  }, [applyCheckedAndRender, commitPendingDeleteToVault]);
 
-  // Hydrate one or more portfolios' data into state (merged)
-  const hydratePortfolios = useCallback(async (pids) => {
-    isHydratingRef.current = true;
-    // Clear current portfolio state
-    setTransactions([]);
-    setSelectedAssets({});
-    setHiddenAssets(new Set());
-    setPriceCache(null);
-    setChartData([]);
-    setStats([]);
-    setAssetCurrencies({});
-    setExchangeRates([]);
-    setLiveQuotes({});
-    colorIdx.current = 0;
-    fetchedRangesRef.current = {};
-    try {
-      const results = await Promise.all(pids.map((pid) => loadPortfolioData(supabase, pid)));
-      const allTxs = [];
-      const sa = {};
-      const hidden = [];
-      results.forEach(({ assets, transactions: dbTxs }) => {
-        allTxs.push(...dbTxs);
-        assets.forEach((a) => {
-          if (!sa[a.ticker]) sa[a.ticker] = { name: a.name, color: a.color };
-          if (a.hidden && !hidden.includes(a.ticker)) hidden.push(a.ticker);
-        });
-      });
-      if (allTxs.length > 0) {
-        setTransactions(allTxs);
-        setSelectedAssets(sa);
-        setHiddenAssets(new Set(hidden));
-        colorIdx.current = Object.keys(sa).filter((t) => t !== CASH_TICKER).length;
-      }
-    } finally {
-      setTimeout(() => { isHydratingRef.current = false; }, 200);
-    }
+  const validatePortfolioNameInput = useCallback((rawName, excludeId = null) => {
+    const name = String(rawName || '').trim();
+    const count = Array.from(name).length;
+    if (count < 1) return { ok: false, error: 'Enter a portfolio name' };
+    if (count > 100) return { ok: false, error: 'Portfolio name must be 100 characters or fewer' };
+    const vps = vaultRef.current?.portfolios || [];
+    if (vps.some((p) => p.id !== excludeId && p.name === name)) return { ok: false, error: 'A portfolio with that name already exists' };
+    return { ok: true, name };
   }, []);
 
-  // Hydrate user data from Supabase (called outside onAuthStateChange to avoid deadlock)
-  const hydratingUserRef = useRef(null);
-  const hydrateFromDB = useCallback(async (u) => {
-    if (hydratingUserRef.current === u.id) return;
-    hydratingUserRef.current = u.id;
-    try {
-      const { profile, portfolios: userPortfolios } = await ensureProfile(supabase, u.id);
-      setPortfolios(userPortfolios);
-      // Restore checked portfolio IDs from view_states, or fall back to active
-      const lastUsedPid = profile?.view_states?.activePortfolioId;
-      const savedChecked = profile?.view_states?.checkedPortfolioIds;
-      let checkedIds;
-      if (savedChecked && savedChecked.length > 0) {
-        const validIds = savedChecked.filter((id) => userPortfolios.some((p) => p.id === id));
-        checkedIds = validIds.length > 0 ? validIds : [userPortfolios[0]?.id];
-      } else {
-        const fallbackPid = userPortfolios.find((p) => p.id === lastUsedPid)?.id || userPortfolios[0]?.id;
-        checkedIds = [fallbackPid];
-      }
-      const activePid = checkedIds.includes(lastUsedPid) ? lastUsedPid : checkedIds[0];
-      setPortfolioId(activePid);
-      setCheckedPortfolioIds(new Set(checkedIds));
-      await hydratePortfolios(checkedIds);
-      if (profile) {
-        if (profile.display_currency) {
-          setDisplayCurrency(profile.display_currency);
-          _displayCurrency = profile.display_currency;
-          localStorage.setItem('investo-currency', profile.display_currency);
-        }
-        if (profile.dark_mode != null) {
-          setDark(profile.dark_mode);
-          localStorage.setItem('investo-dark', String(profile.dark_mode));
-        }
-        if (profile.view_states) {
-          const vs = profile.view_states;
-          if (vs.overviewOpen != null) setOverviewOpen(vs.overviewOpen);
-          if (vs.chartsOpen != null) setChartsOpen(vs.chartsOpen);
-          if (vs.summaryOpen != null) setSummaryOpen(vs.summaryOpen);
-          if (vs.statsOpen != null) setStatsOpen(vs.statsOpen);
-          if (vs.aboutOpen != null) setAboutOpen(vs.aboutOpen);
-        }
-      }
-    } catch (e) {
-      hydratingUserRef.current = null;
-      console.error('Auth hydration error:', e);
-    }
-  }, [hydratePortfolios]);
-
-  // ─── Portfolio management ─────────────────────────────────────────────────
-
-  const switchPortfolio = useCallback(async (pid) => {
-    if (pid === portfolioId && checkedPortfolioIds.size === 1 && checkedPortfolioIds.has(pid)) return;
-    setPortfolioId(pid);
-    setCheckedPortfolioIds(new Set([pid]));
-    await hydratePortfolios([pid]);
+  const handleCreatePortfolio = useCallback((name) => {
+    if (!vaultRef.current) return;
+    const v = validatePortfolioNameInput(name);
+    if (!v.ok) { setUiNotice(v.error); return; }
+    const nowIso = new Date().toISOString();
+    const newP = { id: genId(), name: v.name, createdAt: nowIso, updatedAt: nowIso, assets: [], transactions: [] };
+    const nextVault = JSON.parse(JSON.stringify(vaultRef.current));
+    nextVault.portfolios.push(newP);
+    const res = validateVault(nextVault);
+    if (!res.ok) { setUiNotice(res.error || 'Could not create portfolio'); return; }
+    vaultRef.current = res.vault;
+    if (undoPendingRef.current) commitPendingDeleteToVault({ save: false });
+    markDirty();
+    applyCheckedAndRender([newP.id], newP.id);
+    setNewPortfolioName('');
     setPortfolioSwitcherOpen(false);
-  }, [portfolioId, checkedPortfolioIds, hydratePortfolios]);
+  }, [validatePortfolioNameInput, markDirty, applyCheckedAndRender, commitPendingDeleteToVault, setUiNotice]);
 
-  const handleCreatePortfolio = useCallback(async (name) => {
-    if (!supabase || !user || !name.trim()) return;
-    try {
-      const newP = await createPortfolio(supabase, user.id, name.trim());
-      setPortfolios((prev) => [...prev, newP]);
-      setNewPortfolioName('');
-      await switchPortfolio(newP.id);
-    } catch (e) {
-      console.error('Failed to create portfolio:', e);
-    }
-  }, [user, switchPortfolio]);
-
-  const togglePortfolioCheck = useCallback(async (pid) => {
-    const newChecked = new Set(checkedPortfolioIds);
-    if (newChecked.has(pid)) {
-      newChecked.delete(pid);
-      if (newChecked.size === 0) return; // can't uncheck all
+  const togglePortfolioCheck = useCallback((pid) => {
+    if (!vaultRef.current) return;
+    if (undoPendingRef.current) commitPendingDeleteToVault({ save: true });
+    const current = new Set(checkedIdsRef.current);
+    if (current.has(pid)) {
+      if (current.size === 1) return; // can't uncheck all
+      current.delete(pid);
     } else {
-      newChecked.add(pid);
+      current.add(pid);
     }
-    setCheckedPortfolioIds(newChecked);
-    // If primary is no longer checked, update it
-    if (!newChecked.has(portfolioId)) {
-      setPortfolioId([...newChecked][0]);
-    }
-    await hydratePortfolios([...newChecked]);
-  }, [checkedPortfolioIds, portfolioId, hydratePortfolios]);
+    applyCheckedAndRender([...current], checkedIdsRef.current.has(pid) ? activePidRef.current : pid);
+  }, [applyCheckedAndRender, commitPendingDeleteToVault]);
 
-  const handleDeletePortfolio = useCallback(async (pid) => {
-    if (!supabase || portfolios.length <= 1) return; // prevent deleting last portfolio
-    try {
-      await deletePortfolioDb(supabase, pid);
-      const remaining = portfolios.filter((p) => p.id !== pid);
-      setPortfolios(remaining);
-      // Remove from checked set
-      const newChecked = new Set(checkedPortfolioIds);
-      newChecked.delete(pid);
-      if (newChecked.size === 0) newChecked.add(remaining[0].id);
-      setCheckedPortfolioIds(newChecked);
-      // If we deleted the primary, switch to another
-      if (pid === portfolioId) {
-        setPortfolioId([...newChecked][0]);
-      }
-      await hydratePortfolios([...newChecked]);
-    } catch (e) {
-      console.error('Failed to delete portfolio:', e);
-    }
-  }, [portfolios, portfolioId, checkedPortfolioIds, hydratePortfolios]);
+  const handleDeletePortfolio = useCallback((pid) => {
+    if (!vaultRef.current || (vaultRef.current.portfolios?.length || 0) <= 1) return;
+    if (undoPendingRef.current) commitPendingDeleteToVault({ save: true });
+    const nextVault = JSON.parse(JSON.stringify(vaultRef.current));
+    if (!nextVault.portfolios.some((p) => p.id === pid)) return;
+    nextVault.portfolios = nextVault.portfolios.filter((p) => p.id !== pid);
+    const res = validateVault(nextVault);
+    if (!res.ok) { setUiNotice(res.error || 'Could not delete portfolio'); return; }
+    vaultRef.current = res.vault;
+    markDirty();
+    let checked = [...checkedIdsRef.current].filter((id) => id !== pid);
+    let active = activePidRef.current === pid ? (checked[0] || null) : activePidRef.current;
+    applyCheckedAndRender(checked, active);
+  }, [commitPendingDeleteToVault, applyCheckedAndRender, markDirty, setUiNotice]);
 
   const handleRenamePortfolio = useCallback((pid, name) => {
-    if (!supabase || !name.trim()) return;
-    renamePortfolio(supabase, pid, name.trim());
-    setPortfolios((prev) => prev.map((p) => p.id === pid ? { ...p, name: name.trim() } : p));
+    if (!vaultRef.current) return;
+    const v = validatePortfolioNameInput(name, pid);
+    if (!v.ok) { setUiNotice(v.error); return; }
+    const nextVault = JSON.parse(JSON.stringify(vaultRef.current));
+    const target = nextVault.portfolios.find((p) => p.id === pid);
+    if (!target) return;
+    target.name = v.name;
+    target.updatedAt = new Date().toISOString();
+    const res = validateVault(nextVault);
+    if (!res.ok) { setUiNotice(res.error || 'Could not rename portfolio'); return; }
+    vaultRef.current = res.vault;
+    markDirty();
+    hydrateFromVaultDoc(res.vault, [...checkedIdsRef.current], activePidRef.current);
     setRenamingPortfolioId(null);
     setRenamingPortfolioName('');
-  }, []);
-
-  // Auth state listener — callback must be synchronous to avoid Supabase deadlock
-  useEffect(() => {
-    if (!supabase) return;
-    const { data: { subscription } } = supabase.auth.onAuthStateChange((_event, session) => {
-      if (session?.user) {
-        const u = session.user;
-        setUser({
-          id: u.id, email: u.email,
-          name: (u.user_metadata?.full_name || u.email).split(' ')[0],
-          avatar: u.user_metadata?.avatar_url,
-        });
-        // Defer async DB work outside the callback to prevent deadlock
-        setTimeout(() => hydrateFromDB(u), 0);
-      } else {
-        setUser(null);
-        setPortfolioId(null);
-        setPortfolios([]);
-        setCheckedPortfolioIds(new Set());
-      }
-    });
-    return () => subscription.unsubscribe();
-  }, [hydrateFromDB]);
-
-  const signInWithGoogle = useCallback(async () => {
-    if (!supabase) return;
-    await supabase.auth.signInWithOAuth({ provider: 'google' });
-  }, []);
-
-  const [isSigningOut, setIsSigningOut] = useState(false);
-  const signOut = useCallback(async () => {
-    if (!supabase) return;
-    setIsSigningOut(true);
-    // No sync needed — every mutation is written to DB immediately
-    // Race with timeout to prevent infinite hang from Supabase lock issues
-    try {
-      await Promise.race([
-        supabase.auth.signOut(),
-        new Promise((_, reject) => setTimeout(() => reject(new Error('signOut timeout')), 5000)),
-      ]);
-    } catch { /* ignore — force continue with local cleanup */ }
-    // Clear local state
-    isHydratingRef.current = true;
-    setUser(null);
-    setPortfolioId(null);
-    setPortfolios([]);
-    setCheckedPortfolioIds(new Set());
-    setTransactions([]);
-    setSelectedAssets({});
-    setHiddenAssets(new Set());
-    setPriceCache(null);
-    setChartData([]);
-    setStats([]);
-    setDisplayCurrency('EUR');
-    _displayCurrency = 'EUR';
-    setAssetCurrencies({});
-    setExchangeRates([]);
-    colorIdx.current = 0;
-    fetchedRangesRef.current = {};
-    localStorage.removeItem(LS_KEY);
-    localStorage.removeItem('investo-currency');
-    setIsSigningOut(false);
-    setTimeout(() => { isHydratingRef.current = false; }, 200);
-  }, []);
+    setUiNotice(null);
+  }, [validatePortfolioNameInput, markDirty, hydrateFromVaultDoc, setUiNotice]);
 
   // ─── Auto-fetch prices ──────────────────────────────────────────
 
   useEffect(() => {
     if (transactions.length === 0) return;
+    if (authPhase === 'checking') return;
+    const hydrationOwner = authPhase === 'guest' ? 'guest' : user?.id;
+    if (hydratingUserRef.current !== hydrationOwner) return;
+    const epoch = epochRef.current;
 
     // Global start = oldest transaction date across ALL tickers
     const allTickers = [...new Set(transactions.map((tx) => tx.ticker))];
@@ -1842,10 +4977,12 @@ const App = () => {
 
     let cancelled = false;
     const debounce = setTimeout(async () => {
+      if (epoch !== epochRef.current) return;
       setIsSimulating(true);
       setFetchError(null);
       try {
         const result = needsFetch && tickers.length > 0 ? await fetchPrices(dateRanges) : { prices: {}, currencies: {} };
+        if (epoch !== epochRef.current) return;
         const prices = result.prices;
         if (!cancelled) {
           // Update asset currencies from API metadata
@@ -1876,18 +5013,18 @@ const App = () => {
           // Always fetch exchange rates — needed for currency switching (bank + stocks)
           try {
             const rates = await fetchExchangeRates(fetchStart, TODAY);
-            if (!cancelled && rates.length > 0) setExchangeRates(rates);
+            if (!cancelled && epoch === epochRef.current && rates.length > 0) setExchangeRates(rates);
           } catch { /* exchange rate fetch is best-effort */ }
         }
       } catch {
-        if (!cancelled) setFetchError('Failed to fetch market data.');
+        if (!cancelled && epoch === epochRef.current) setFetchError('Failed to fetch market data.');
       } finally {
-        if (!cancelled) setIsSimulating(false);
+        if (!cancelled && epoch === epochRef.current) setIsSimulating(false);
       }
     }, 500);
 
     return () => { cancelled = true; clearTimeout(debounce); };
-  }, [transactions]);
+  }, [transactions, authPhase, user?.id]);
 
   // ─── Merge live quotes into price cache ─────────────────────────────────────
 
@@ -1915,26 +5052,58 @@ const App = () => {
   // ─── Backfill missing priceAtEntry for imported shares-based transactions ─
   useEffect(() => {
     if (!livePriceCache) return;
-    let updatedTxs = [];
-    setTransactions((prev) => {
+    const resolveBackfillPrice = (ticker, date) => {
+      if (ticker === CASH_TICKER) return null;
+      const prices = livePriceCache[ticker];
+      if (!prices?.length) return null;
+      const entry = prices.findLast((p) => p.date <= date);
+      if (!entry || !Number.isFinite(entry.price) || entry.price <= 0) return null;
+      return entry.price;
+    };
+    if (vaultRef.current) {
+      const nextVault = JSON.parse(JSON.stringify(vaultRef.current));
+      const nowIso = new Date().toISOString();
+      const patchById = new Map();
       let changed = false;
-      const next = prev.map((tx) => {
-        if (tx.ticker === CASH_TICKER || tx.shares == null || (tx.priceAtEntry != null && tx.priceAtEntry > 0)) return tx;
-        const prices = livePriceCache[tx.ticker];
-        if (!prices?.length) return tx;
-        const entry = prices.findLast((p) => p.date <= tx.date);
-        if (!entry || entry.price <= 0) return tx;
-        changed = true;
-        const updated = { ...tx, priceAtEntry: entry.price };
-        updatedTxs.push(updated);
-        return updated;
+      for (const p of nextVault.portfolios) {
+        let pChanged = false;
+        for (const tx of p.transactions || []) {
+          if (!tx || tx.shares == null || tx.priceAtEntry !== 0) continue;
+          const price = resolveBackfillPrice(tx.ticker, tx.date);
+          if (price == null) continue;
+          tx.priceAtEntry = price;
+          patchById.set(tx.id, price);
+          pChanged = true;
+          changed = true;
+        }
+        if (pChanged) p.updatedAt = nowIso;
+      }
+      if (!changed) return;
+      const res = validateVault(nextVault);
+      if (!res.ok) return;
+      vaultRef.current = res.vault;
+      const nextTxs = transactions.map((tx) => {
+        if (!patchById.has(tx.id) || tx.ticker === CASH_TICKER || tx.shares == null || tx.priceAtEntry !== 0) return tx;
+        return { ...tx, priceAtEntry: patchById.get(tx.id) };
       });
-      return changed ? next : prev;
-    });
-    if (supabase && portfolioId && updatedTxs.length > 0) {
-      updatedTxs.forEach((tx) => updateTransaction(supabase, portfolioId, tx));
+      if (nextTxs.some((tx, i) => tx !== transactions[i])) setTransactions(nextTxs);
+      dirtyRef.current = true;
+      unsentRef.current = true;
+      editSeqRef.current += 1;
+      if (!inFlightRef.current && !overlayRef.current) scheduleSaveRef.current?.();
+      return;
     }
-  }, [livePriceCache, supabase, portfolioId]);
+    if (authPhaseRef.current !== 'guest') return;
+    const nextTxs = transactions.map((tx) => {
+      if (!isPlainObj(tx) || tx.shares == null || tx.priceAtEntry !== 0) return tx;
+      if (!sanitizeTx(tx).ok) return tx;
+      const price = resolveBackfillPrice(tx.ticker, tx.date);
+      if (price == null) return tx;
+      return { ...tx, priceAtEntry: price };
+    });
+    if (nextTxs.every((tx, i) => tx === transactions[i])) return;
+    setTransactions(nextTxs);
+  }, [livePriceCache, transactions]);
 
   // ─── Recompute chart
 
@@ -2138,7 +5307,7 @@ const App = () => {
   useEffect(() => {
     if (modalInputMode !== 'shares') return;
     const shares = Number(modalShares);
-    if (!shares || shares <= 0) { setModalAmount(0); setModalPrice(null); return; }
+    if (!shares || shares <= 0) { setModalAmount(0); if (!priceTouched) setModalPrice(null); return; }
     const ticker = stagedAsset?.symbol || sellTicker || editingTx?.ticker;
     if (!ticker) return;
 
@@ -2151,21 +5320,22 @@ const App = () => {
         const native = assetCurrencies[ticker] || displayCurrency;
         const rate = getConversionRate(native, modalDate);
         setModalAmount(Math.round(shares * closingPrice * rate * 100) / 100);
-        setModalPrice(closingPrice);
+        if (!priceTouched) setModalPrice(closingPrice);
         return;
       }
     }
 
     // No cached price — fetch on-demand for this ticker/date
     let cancelled = false;
+    const epoch = epochRef.current;
     setModalAmount(0);
-    setModalPrice(null);
+    if (!priceTouched) setModalPrice(null);
     const period1 = Math.floor(new Date(modalDate + 'T00:00:00').getTime() / 1000) - 86400 * 7;
     const period2 = Math.floor(new Date(modalDate + 'T00:00:00').getTime() / 1000) + 86400;
     fetch(`/api/chart/v8/finance/chart/${encodeURIComponent(ticker)}?period1=${period1}&period2=${period2}&interval=1d`)
       .then(r => r.ok ? r.json() : null)
       .then(data => {
-        if (cancelled) return;
+        if (cancelled || epoch !== epochRef.current) return;
         const result = data?.chart?.result?.[0];
         if (!result?.timestamp) return;
         const timestamps = result.timestamp;
@@ -2181,11 +5351,11 @@ const App = () => {
         const nativeCur = result.meta?.currency?.toUpperCase() || displayCurrency;
         const rate = getConversionRate(nativeCur, modalDate);
         setModalAmount(Math.round(shares * closingPrice * rate * 100) / 100);
-        setModalPrice(closingPrice);
+        if (!priceTouched) setModalPrice(closingPrice);
       })
       .catch(() => {});
     return () => { cancelled = true; };
-  }, [modalInputMode, modalShares, modalDate, stagedAsset, sellTicker, editingTx, livePriceCache, assetCurrencies, displayCurrency, getConversionRate]);
+  }, [modalInputMode, modalShares, modalDate, stagedAsset, sellTicker, editingTx, livePriceCache, assetCurrencies, displayCurrency, getConversionRate, priceTouched]);
 
   const chartTickers = selectedTickers.filter((t) => !hiddenAssets.has(t) && livePriceCache?.[t]);
 
@@ -2230,6 +5400,10 @@ const App = () => {
 
   useEffect(() => {
     if (!priceCache) return;
+    if (authPhase === 'checking') return;
+    const hydrationOwner = authPhase === 'guest' ? 'guest' : user?.id;
+    if (hydratingUserRef.current !== hydrationOwner) return;
+    const epoch = epochRef.current;
     const tickers = Object.keys(priceCache).filter((t) => t !== CASH_TICKER && priceCache[t]?.length > 0);
     if (tickers.length === 0) return;
     // Only fetch tickers we don't already have a quote for today
@@ -2238,7 +5412,7 @@ const App = () => {
     let cancelled = false;
     Promise.all(needed.map((t) => fetchQuote(t).then((q) => [t, q]).catch(() => [t, null])))
       .then((results) => {
-        if (cancelled) return;
+        if (cancelled || epoch !== epochRef.current) return;
         const updates = {};
         results.forEach(([t, q]) => { if (q) updates[t] = q; });
         if (Object.keys(updates).length > 0) {
@@ -2246,7 +5420,7 @@ const App = () => {
         }
       });
     return () => { cancelled = true; };
-  }, [priceCache]);
+  }, [priceCache, authPhase, user?.id]);
 
   // Build two marker sets: per-asset line + Total Portfolio line
   const { assetMarkers, portfolioMarkers } = useMemo(() => {
@@ -2285,22 +5459,2395 @@ const App = () => {
   const toggleDark = useCallback(() => {
     const next = !dark;
     setDark(next);
-    localStorage.setItem('investo-dark', next);
-    if (supabase && user) updateProfile(supabase, user.id, { dark_mode: next });
-  }, [dark, user]);
+    if (authPhase === 'guest' || !user) {
+      try { localStorage.setItem('investo-dark', String(next)); } catch { /* ignore */ }
+      return;
+    }
+    profilePrefsRef.current = { ...profilePrefsRef.current, dark_mode: next };
+    profileDirtyRef.current = true;
+    updateCacheProfile();
+    pushProfile();
+  }, [dark, user, authPhase, updateCacheProfile, pushProfile]);
 
-  const toggleCurrency = useCallback(() => {
-    const next = displayCurrency === 'USD' ? 'EUR' : 'USD';
+  const toggleCurrency = useCallback((value) => {
+    const next = value === 'USD' || value === 'EUR' ? value : (displayCurrency === 'USD' ? 'EUR' : 'USD');
+    if (next === displayCurrency) return;
     setDisplayCurrency(next);
     _displayCurrency = next;
-    localStorage.setItem('investo-currency', next);
-    if (supabase && user) updateProfile(supabase, user.id, { display_currency: next });
-  }, [displayCurrency, user]);
+    if (authPhase === 'guest' || !user) {
+      try { localStorage.setItem('investo-currency', next); } catch { /* ignore */ }
+      return;
+    }
+    profilePrefsRef.current = { ...profilePrefsRef.current, display_currency: next };
+    profileDirtyRef.current = true;
+    updateCacheProfile();
+    pushProfile();
+  }, [displayCurrency, user, authPhase, updateCacheProfile, pushProfile]);
 
 
+  // ─── Auth flows: setup / migration / forced reset / security ─────────────
+
+  const randB64 = (n) => b64encode(globalThis.crypto.getRandomValues(new Uint8Array(n)));
+
+  const validateNewPassphrase = (pass, confirm) => {
+    const p = typeof pass === 'string' ? pass : '';
+    const norm = p.normalize('NFC');
+    const cp = Array.from(norm).length;
+    if (cp < 12) return { ok: false, error: 'Passphrase must be at least 12 characters' };
+    if (cp > 1024) return { ok: false, error: 'Passphrase must be 1024 characters or fewer' };
+    if (typeof confirm !== 'string' || confirm.normalize('NFC') !== norm) return { ok: false, error: 'Passphrases do not match' };
+    return { ok: true, normalized: norm };
+  };
+
+  const selectedMirrorKeys = (st) => {
+    const keys = [];
+    const mirrors = st?.mirrors || [];
+    for (const m of mirrors) {
+      if (m.status === 'ok') {
+        if (m.checked) keys.push(m.key);
+        else if (st?.deleteUnchecked) keys.push(m.key);
+      } else if (m.deleteChecked) {
+        keys.push(m.key);
+      }
+    }
+    if (st?.guestStatus === 'ok') {
+      if (st.guestChecked || st.guestDeleteChecked || st.deleteUnchecked) keys.push('investo-portfolio');
+    } else if (st?.guestStatus === 'unreadable') {
+      if (st.guestDeleteChecked) keys.push('investo-portfolio');
+    }
+    return Array.from(new Set(keys));
+  };
+
+  const freshPortfolioName = (usedNames) => {
+    for (let n = 1; n < 100000; n++) {
+      const cand = `Portfolio ${n}`;
+      if (!usedNames.has(cand)) { usedNames.add(cand); return cand; }
+    }
+    return 'Portfolio';
+  };
+
+  const previewLocalDroppedCount = (data, locator, name, now) => {
+    if (!data) return 0;
+    try {
+      const conv = guestLocalToVaultPortfolio(data, {
+        now, idMap: {}, frozen: false, portfolioLocator: locator, name,
+      });
+      return conv.ok ? (conv.dropped || []).length : 0;
+    } catch { return 0; }
+  };
+
+  const buildSetupVault = (st, opts = {}) => {
+    const frozen = opts.frozen === true;
+    const baseCtx = st.mapContext && typeof st.mapContext === 'object'
+      ? st.mapContext
+      : { now: new Date().toISOString(), idMap: {} };
+    const ctx = { now: baseCtx.now, idMap: baseCtx.idMap || {}, frozen };
+    let vault;
+    let legacyDropped = [];
+    if (st.kind === 'migration') {
+      const mapped = mapLegacyToVault(st.snapshot, ctx);
+      if (!mapped.ok) return mapped;
+      vault = JSON.parse(JSON.stringify(mapped.vault));
+      legacyDropped = mapped.dropped || [];
+    } else {
+      vault = { schema: 1, portfolios: [] };
+    }
+    const extraDropped = [];
+    const usedIds = new Set(vault.portfolios.map((p) => p.id));
+    const usedNames = new Set(vault.portfolios.map((p) => p.name));
+    const addLocalDoc = (data, locator, name) => {
+      const conv = guestLocalToVaultPortfolio(data, {
+        now: ctx.now, idMap: ctx.idMap, frozen, portfolioLocator: locator, name,
+      });
+      if (!conv.ok) return { ok: false, added: false };
+      const convDropped = conv.dropped || [];
+      if (conv.portfolio.transactions.length === 0 && conv.portfolio.assets.length === 0 && convDropped.length > 0) {
+        extraDropped.push(...convDropped);
+        return { ok: true, added: false, dropped: convDropped };
+      }
+      let p = conv.portfolio;
+      if (usedIds.has(p.id)) {
+        for (let n = 1; n < 100; n++) {
+          const conv2 = guestLocalToVaultPortfolio(data, {
+            now: ctx.now, idMap: ctx.idMap, frozen, portfolioLocator: `${locator}#${n}`, name,
+          });
+          if (conv2.ok && !usedIds.has(conv2.portfolio.id)) { p = conv2.portfolio; break; }
+        }
+        if (usedIds.has(p.id)) return { ok: false, added: false };
+      }
+      usedIds.add(p.id);
+      usedNames.add(p.name);
+      vault.portfolios.push(p);
+      extraDropped.push(...convDropped);
+      return { ok: true, added: true, dropped: convDropped };
+    };
+    // Apply mirror diffs to matching legacy portfolios first.
+    for (const m of st.mirrors || []) {
+      if (!(m.matching && m.diff)) continue;
+      if (!m.checked || m.status !== 'ok') continue;
+      const targetId = m.matchingPid || m.pid;
+      const hit = vault.portfolios.find((x) => x.id === targetId)
+        || vault.portfolios.find((x) => typeof x.id === 'string' && typeof m.pid === 'string' && x.id.toLowerCase() === m.pid.toLowerCase());
+      if (!hit) continue;
+      const p = hit;
+      const d = m.diff;
+      if (m.optPrice && Array.isArray(d.priceOverrides)) {
+        for (const o of d.priceOverrides) {
+          const tx = (p.transactions || []).find((t) => t.id === o.id);
+          if (tx) tx.price = o.price;
+        }
+      }
+      if (m.optLocalTx && Array.isArray(d.localOnlyTransactions)) {
+        for (const tx of d.localOnlyTransactions) {
+          if (!(p.transactions || []).some((t) => t.id === tx.id)) {
+            p.transactions = p.transactions || [];
+            p.transactions.push(JSON.parse(JSON.stringify(tx)));
+          }
+        }
+      }
+      if (m.optChangedTx && Array.isArray(d.changedTransactions)) {
+        for (const c of d.changedTransactions) {
+          const idx = (p.transactions || []).findIndex((t) => t.id === c.id);
+          if (idx >= 0) {
+            const keepId = p.transactions[idx].id;
+            p.transactions[idx] = { ...JSON.parse(JSON.stringify(c.local)), id: keepId };
+          }
+        }
+      }
+      if (m.optLocalAssets && Array.isArray(d.localOnlyAssets)) {
+        p.assets = p.assets || [];
+        for (const a of d.localOnlyAssets) {
+          if (!p.assets.some((x) => x.ticker === a.ticker)) p.assets.push(JSON.parse(JSON.stringify(a)));
+        }
+      }
+      if (m.optChangedAssets && Array.isArray(d.changedAssets)) {
+        for (const c of d.changedAssets) {
+          const idx = (p.assets || []).findIndex((x) => x.ticker === c.ticker);
+          if (idx >= 0) {
+            p.assets[idx] = { ...p.assets[idx], name: c.local.name, color: c.local.color, hidden: c.local.hidden === true };
+          }
+        }
+      }
+      p.updatedAt = ctx.now;
+    }
+    // Fresh extra portfolios, with deterministic naming precedence.
+    if (st.kind === 'setup') {
+      if (st.guestChecked && st.guest && (st.guestStatus === 'ok' || !st.guestStatus)) {
+        addLocalDoc(st.guest, 'guest:local', 'Default');
+      }
+      for (const m of st.mirrors || []) {
+        if (m.matching && m.diff) continue;
+        if (m.status === 'ok' && m.checked) {
+          addLocalDoc(m.data, `mirror:${m.pid || m.key}`, freshPortfolioName(usedNames));
+        }
+      }
+    } else {
+      for (const m of st.mirrors || []) {
+        if (m.matching && m.diff) continue;
+        if (m.status === 'ok' && m.checked) {
+          addLocalDoc(m.data, `mirror:${m.pid || m.key}`, freshPortfolioName(usedNames));
+        }
+      }
+      if (st.guestChecked && st.guest && (st.guestStatus === 'ok' || !st.guestStatus)) {
+        addLocalDoc(st.guest, 'guest:local', freshPortfolioName(usedNames));
+      }
+    }
+    if (vault.portfolios.length === 0) {
+      const conv = guestLocalToVaultPortfolio(
+        { transactions: [], selectedAssets: {}, hiddenAssets: [] },
+        { now: ctx.now, idMap: ctx.idMap, frozen, portfolioLocator: 'fresh:default', name: 'Default' }
+      );
+      if (!conv.ok) return { ok: false, error: conv.error || 'Could not create default portfolio' };
+      vault.portfolios.push(conv.portfolio);
+    }
+    const names = dedupePortfolioNames(vault.portfolios.map((p) => p.name));
+    vault.portfolios.forEach((p, i) => { p.name = names[i] || p.name; });
+    const validated = validateVault(vault);
+    if (!validated.ok) return validated;
+    return {
+      ok: true,
+      vault: validated.vault,
+      dropped: [...legacyDropped, ...extraDropped],
+      mapContext: { now: ctx.now, idMap: ctx.idMap },
+    };
+  };
+
+  const finishCreateVault = async (st, vaultDoc, mode) => {
+    const uid = userIdRef.current;
+    if (!uid) return;
+    const fail = (message) => setSetupState((prev) => ({ ...prev, busy: false, error: message }));
+    const triage = (message) => setSetupState((prev) => ({ ...prev, busy: false, error: null, triage: { message } }));
+    const liveCache = readVaultCache(uid);
+    if (liveCache.status === 'damaged') {
+      setSetupState((prev) => ({ ...prev, busy: false, cacheGate: { status: 'damaged', confirmed: false }, error: 'The local encrypted backup on this device is damaged. Confirm deletion before continuing.' }));
+      return;
+    }
+    if (liveCache.status === 'ok' && !(st.cacheGate && st.cacheGate.confirmed)) {
+      setSetupState((prev) => ({ ...prev, busy: false, cacheGate: { status: 'ok', confirmed: false }, error: 'Confirm overwriting the local encrypted backup before continuing.' }));
+      return;
+    }
+    if (!hasCryptoSupport()) {
+      fail('Unsupported browser');
+      return;
+    }
+    const passCheck = validateNewPassphrase(st.passphrase, st.confirmPass ?? st.passphrase);
+    if (!passCheck.ok) { fail(passCheck.error); return; }
+    let recNorm;
+    try {
+      recNorm = normalizeRecoveryCode(st.recoveryInput || '');
+    } catch {
+      fail('Invalid recovery code');
+      return;
+    }
+    if (recNorm !== st.recovery) {
+      fail('Recovery code does not match');
+      return;
+    }
+    const validated = validateVault(vaultDoc);
+    if (!validated.ok) { fail(validated.error || 'Invalid vault'); return; }
+    const finalVault = validated.vault;
+    const mapContext = st.mapContext && typeof st.mapContext === 'object'
+      ? st.mapContext
+      : { now: new Date().toISOString(), idMap: {} };
+    let frozenReplay = null;
+    if (mode === 'migration') {
+      try {
+        const replay = buildSetupVault({ ...st, kind: 'migration', mapContext }, { frozen: true });
+        if (!replay.ok) throw new Error(replay.error || 'Invalid frozen replay');
+        frozenReplay = replay.vault;
+        if (!compareVaultDeep(frozenReplay, finalVault)) {
+          throw new Error('Mapped preview changed before migration');
+        }
+      } catch (e) {
+        fail(e?.message || 'Could not verify deterministic migration mapping');
+        return;
+      }
+    }
+    let legacyIdentity = null;
+    if (mode === 'migration') {
+      const idRes = await fetchLegacyIdentity(supabase, uid);
+      if (!idRes.ok) {
+        fail(idRes.error || 'Could not verify legacy data before migration');
+        return;
+      }
+      if (st.legacyIdentity && !sameLegacyIdentity(idRes, st.legacyIdentity)) {
+        fail('Legacy data changed since the migration preview. Reload migration and review the updated preview.');
+        return;
+      }
+      legacyIdentity = idRes;
+    }
+    let encrypted;
+    let dekKey = null;
+    let keysPayload = null;
+    try {
+      const generated = await generateDek();
+      dekKey = generated.key;
+      const raw = generated.raw;
+      const salt = randB64(16);
+      const recoverySalt = randB64(16);
+      const passKek = await deriveKek(passCheck.normalized, salt, PBKDF2_ITERATIONS, 1);
+      const passWrap = await wrapDek(raw, passKek, dekAad(uid, 1));
+      const recKek = await deriveKek(recNorm, recoverySalt, PBKDF2_ITERATIONS, 1);
+      const recWrap = await wrapDek(raw, recKek, recoveryAad(uid, 1));
+      raw.fill(0);
+      keysPayload = {
+        kdf: 'PBKDF2-SHA256',
+        iterations: PBKDF2_ITERATIONS,
+        salt,
+        wrapped_dek: passWrap.wrapped,
+        wrapped_nonce: passWrap.nonce,
+        recovery_salt: recoverySalt,
+        recovery_wrapped_dek: recWrap.wrapped,
+        recovery_nonce: recWrap.nonce,
+        key_version: 1,
+      };
+      try {
+        encrypted = await encryptVault(finalVault, dekKey, vaultAad(uid, 1));
+      } catch (e) {
+        if (String(e?.message || '').includes('plaintext exceeds')) {
+          setOverLimitState({ type: 'over-limit', stage: 'plaintext' });
+          setUiNotice('Vault too large');
+          fail('Vault too large');
+        } else {
+          fail(e?.message || 'Could not encrypt vault');
+        }
+        return;
+      }
+      if (encrypted.ciphertext.length > MAX_CIPHERTEXT_CHARS) {
+        setOverLimitState({ type: 'over-limit', stage: 'ciphertext' });
+        setUiNotice('Vault too large');
+        fail('Vault too large');
+        return;
+      }
+    } catch (e) {
+      fail(e?.message || 'Could not create encryption keys');
+      return;
+    }
+    const vaultPayload = { version: 1, nonce: encrypted.nonce, ciphertext: encrypted.ciphertext };
+    const keysMatchSent = (row) => !!row
+      && row.user_id === uid
+      && row.kdf === keysPayload.kdf
+      && row.iterations === keysPayload.iterations
+      && row.key_version === keysPayload.key_version
+      && row.salt === keysPayload.salt
+      && row.wrapped_dek === keysPayload.wrapped_dek
+      && row.wrapped_nonce === keysPayload.wrapped_nonce
+      && row.recovery_salt === keysPayload.recovery_salt
+      && row.recovery_wrapped_dek === keysPayload.recovery_wrapped_dek
+      && row.recovery_nonce === keysPayload.recovery_nonce;
+    const vaultMatchesSent = (row) => !!row
+      && row.user_id === uid
+      && row.version === vaultPayload.version
+      && row.nonce === vaultPayload.nonce
+      && row.ciphertext === vaultPayload.ciphertext;
+    const recheckRows = async () => {
+      const [kv, vr] = await Promise.all([fetchVaultKeys(supabase, uid), fetchVault(supabase, uid)]);
+      return { kv, vr };
+    };
+    const rollbackAttempt = async () => {
+      const { kv, vr } = await recheckRows();
+      if (!kv.ok || !vr.ok) return { ok: false, reason: 'read-failed' };
+      if (!kv.row || !vr.row) return { ok: false, reason: 'partial' };
+      if (!keysMatchSent(kv.row) || !vaultMatchesSent(vr.row)) return { ok: false, reason: 'mismatch' };
+      const del = await deleteOwnVaultRows(supabase, uid);
+      if (!del.ok) return { ok: false, reason: 'delete-failed' };
+      return { ok: true };
+    };
+    const rollbackAndReport = async (message) => {
+      const rb = await rollbackAttempt();
+      sessionRef.current = { dekKey: null, keys: null };
+      if (rb.ok) {
+        fail(`${message} The new vault was rolled back; legacy data is untouched.`);
+      } else {
+        triage(`${message} The new vault rows could not be safely rolled back; nothing was deleted automatically.`);
+      }
+    };
+    const res = await createVaultRpc(supabase, keysPayload, vaultPayload);
+    if (!res.ok) {
+      const status = typeof res.status === 'number' ? res.status : 0;
+      if (res.code === '23505') {
+        const { kv, vr } = await recheckRows();
+        if (!kv.ok || !vr.ok) {
+          triage('Could not verify existing vault rows after a create conflict. Nothing was deleted.');
+          return;
+        }
+        if (!kv.row || !vr.row) {
+          triage('A vault conflict was reported but its rows could not be read back. Nothing was deleted.');
+          return;
+        }
+        if (!(keysMatchSent(kv.row) && vaultMatchesSent(vr.row))) {
+          triage('A different vault already exists for this account on another device. Nothing was overwritten or deleted.');
+          return;
+        }
+      } else {
+        const ambiguous = res.offline === true || !status || status >= 500 || status === 408 || status === 429;
+        if (!ambiguous) {
+          fail(res.error || 'Could not create vault');
+          return;
+        }
+        const rb = await rollbackAttempt();
+        if (rb.ok) {
+          fail(`${res.error || 'Could not create vault.'} Nothing was saved; retry when the connection is stable.`);
+        } else if (rb.reason === 'delete-failed') {
+          triage('Vault creation could not be confirmed and rolling back the temporary rows failed. Retry to re-check your account; legacy data is untouched.');
+        } else {
+          triage('Vault creation could not be confirmed safely and the existing rows do not match this attempt. Nothing was deleted; retry to re-check your account.');
+        }
+        return;
+      }
+    }
+    if (mode === 'migration') {
+      const postId = await fetchLegacyIdentity(supabase, uid);
+      if (!postId.ok) { await rollbackAndReport('Could not verify legacy data after creating the vault.'); return; }
+      if (!sameLegacyIdentity(postId, legacyIdentity)) { await rollbackAndReport('Legacy data changed during migration.'); return; }
+      const lvPost = await loadLegacyVault(supabase, uid);
+      if (!lvPost.ok) { await rollbackAndReport('Could not re-read legacy data after creating the vault.'); return; }
+      let postMapped;
+      try {
+        postMapped = buildSetupVault({ ...st, kind: 'migration', snapshot: lvPost.snapshot, mapContext }, { frozen: true });
+      } catch (e) {
+        postMapped = { ok: false, error: e?.message || 'Deterministic replay failed' };
+      }
+      if (!postMapped.ok || !compareVaultDeep(postMapped.vault, frozenReplay)) {
+        await rollbackAndReport('Legacy data mapping changed during migration.');
+        return;
+      }
+      const vr = await fetchVault(supabase, uid);
+      if (!vr.ok) { await rollbackAndReport('Could not verify the new vault after creating it.'); return; }
+      if (!vr.row) {
+        triage('The new vault row is missing after creation. Nothing was deleted; retry to re-check your account.');
+        return;
+      }
+      if (!vaultMatchesSent(vr.row)) {
+        triage('A different vault row was found after creation. Nothing was deleted.');
+        return;
+      }
+      let decVault;
+      try {
+        decVault = await decryptVault(vr.row.nonce, vr.row.ciphertext, dekKey, vaultAad(uid, vr.row.version));
+      } catch {
+        await rollbackAndReport('The created vault could not be decrypted for verification.');
+        return;
+      }
+      const decVal = validateVault(decVault);
+      if (!decVal.ok || !compareVaultDeep(decVal.vault, frozenReplay)) {
+        await rollbackAndReport('The created vault did not match the deterministic legacy mapping.');
+        return;
+      }
+    }
+    let keysRow = null;
+    const kr = await fetchVaultKeys(supabase, uid);
+    if (kr.ok && kr.row) {
+      if (!keysMatchSent(kr.row)) {
+        triage('Vault keys differ from what this setup wrote. Nothing was deleted; retry to re-check your account.');
+        return;
+      }
+      const kv = validateVaultKeysRow(kr.row, uid);
+      if (!kv.ok) {
+        if (mode === 'migration') { await rollbackAndReport(kv.error || 'Vault keys could not be verified'); }
+        else {
+          const rb = await rollbackAttempt();
+          if (rb.ok) fail(`${kv.error || 'Vault keys could not be verified'} The new vault was rolled back.`);
+          else triage(`${kv.error || 'Vault keys could not be verified'} The new vault rows could not be safely rolled back; nothing was deleted automatically.`);
+        }
+        return;
+      }
+      keysRow = kv.keys;
+    } else if (kr.ok) {
+      triage('Vault keys are missing after setup. Retry to re-check your account.');
+      return;
+    } else {
+      keysRow = { ...keysPayload, user_id: uid, wrap_seq: 1, created_at: null, updated_at: null };
+    }
+    if (mode === 'migration') {
+      const preCleanupId = await fetchLegacyIdentity(supabase, uid);
+      if (!preCleanupId.ok) { await rollbackAndReport('Could not verify legacy data before cleanup.'); return; }
+      if (!sameLegacyIdentity(preCleanupId, legacyIdentity)) { await rollbackAndReport('Legacy data changed during migration.'); return; }
+    }
+    const ref = { version: 1, nonce: encrypted.nonce, sha256: await sha256Hex(encrypted.ciphertext) };
+    const ownedLocalKeys = selectedMirrorKeys(st);
+    ownedLocalKeysRef.current = ownedLocalKeys;
+    sessionRef.current = { dekKey, keys: keysRow };
+    const clean = { version: 1, nonce: encrypted.nonce, ciphertext: encrypted.ciphertext };
+    const profileForCache = normalizeProfilePrefs(clientProfileRef.current || { dark_mode: false, display_currency: 'EUR' });
+    const preCache = {
+      keys: keysRow,
+      profile: profileForCache,
+      profileDirty: false,
+      pending: false,
+      baseVersion: 1,
+      version: 1,
+      nonce: encrypted.nonce,
+      ciphertext: encrypted.ciphertext,
+      base: ref,
+      lastSent: null,
+      ownedLocalKeys: [...ownedLocalKeys],
+    };
+    const preWrite = writeVaultCache(uid, preCache);
+    if (preWrite.ok) {
+      cacheStatusRef.current = 'ok';
+      cacheRef.current = preCache;
+      lastCacheSigRef.current = JSON.stringify([1, 1, encrypted.nonce, encrypted.ciphertext, ref, null, false]);
+    }
+    const seedPrefs = mode === 'migration'
+      ? migrationUiPrefs(st.snapshot?.viewStates, finalVault)
+      : { viewStates: defaultViewStates(), activePortfolioId: null, checkedPortfolioIds: [] };
+    let cleanRes = null;
+    let staleRes = null;
+    if (mode === 'migration') {
+      cleanRes = await cleanupAfterMigration(supabase, uid);
+      if (ownedLocalKeys.length > 0) clearCurrentUserLocalKeys(uid, ownedLocalKeys);
+      writeUiPrefs(uid, seedPrefs);
+    } else {
+      if (ownedLocalKeys.length > 0) clearCurrentUserLocalKeys(uid, ownedLocalKeys);
+      try {
+        staleRes = await cleanupStaleProfile(supabase, uid);
+      } catch (e) {
+        staleRes = { ok: false, error: e?.message || 'Could not clean up stale profile data' };
+      }
+      writeUiPrefs(uid, seedPrefs);
+    }
+    forceResetRef.current = null;
+    finishUnlocked({
+      uid,
+      vault: finalVault,
+      keysRow,
+      baseVersion: 1,
+      base: ref,
+      cacheClean: clean,
+      profileDirty: false,
+      serverPrefs: clientProfileRef.current || { dark_mode: false, display_currency: 'EUR' },
+      cache: { ownedLocalKeys },
+      seedUiPrefs: seedPrefs,
+    });
+    setSetupState(null);
+    if (mode === 'migration') {
+      if (!cleanRes || !cleanRes.ok) {
+        setLeftoverInfo({ kind: 'loading' });
+        checkLeftovers(uid);
+      } else {
+        setLeftoverInfo(null);
+      }
+    } else {
+      if (staleRes && !staleRes.ok) setLeftoverInfo({ kind: 'stale-error', error: staleRes.error || 'Could not clean up stale profile data' });
+      else { setLeftoverInfo(null); checkLeftovers(uid); }
+    }
+  };
+
+  const handleSetupTriageRetry = useCallback(() => {
+    setSetupState(null);
+    setOverLimitState(null);
+    if (userRef.current) bootUser(userRef.current);
+    else changePhase('checking');
+  }, [bootUser, changePhase]);
+
+  const handleSetupCacheOverwrite = useCallback(() => {
+    setSetupState((prev) => (prev && prev.cacheGate ? { ...prev, cacheGate: { ...prev.cacheGate, confirmed: true }, error: null } : prev));
+  }, []);
+
+  const handleSetupDeleteDamagedCache = useCallback(() => {
+    const uid = userIdRef.current;
+    if (!uid) return;
+    if (!window.confirm('Delete the damaged local encrypted backup? This cannot be undone.')) return;
+    clearVaultCache(uid);
+    setCacheStatusAndRef('absent', null);
+    setCacheDamagedNotice(false);
+    setSetupState((prev) => (prev ? { ...prev, cacheGate: null, error: null } : prev));
+    setBootError((b) => (b && b.type === 'cache-damaged' ? null : b));
+  }, []);
+
+  const handleSetupAction = async () => {
+    const st = setupState;
+    if (!st || st.busy) return;
+    if (st.triage) return;
+    if (st.cacheGate && !st.cacheGate.confirmed) return;
+    if (st.step === 'passphrase') {
+      const check = validateNewPassphrase(st.passphrase, st.confirmPass ?? st.passphrase);
+      if (!check.ok) { setSetupState({ ...st, error: check.error }); return; }
+      setSetupState({
+        ...st,
+        step: 'recovery',
+        recovery: st.recovery || generateRecoveryCode(),
+        recoveryInput: '',
+        error: null,
+      });
+      return;
+    }
+    setSetupState({ ...st, busy: true, error: null });
+    const built = buildSetupVault(st);
+    if (!built.ok) { setSetupState({ ...st, busy: false, error: built.error || 'Invalid vault' }); return; }
+    const nextSt = {
+      ...st,
+      mapContext: built.mapContext,
+      dropped: built.dropped && built.dropped.length ? built.dropped : (st.dropped || []),
+    };
+    setSetupState((prev) => (prev ? { ...prev, mapContext: built.mapContext, dropped: nextSt.dropped } : prev));
+    await finishCreateVault(nextSt, built.vault, st.kind === 'migration' ? 'migration' : 'setup');
+  };
+
+  const loadMigrationState = useCallback(async () => {
+    const uid = userIdRef.current;
+    if (!uid || !supabase) return;
+    setSetupState({ kind: 'migration', loading: true, step: 'preflight', busy: false, error: null });
+    const lv = await loadLegacyVault(supabase, uid);
+    if (!lv.ok) {
+      setSetupState({ kind: 'migration', loading: false, error: lv.error || 'Could not load legacy data' });
+      return;
+    }
+    const mapContext = { now: new Date().toISOString(), idMap: {} };
+    const mapped = mapLegacyToVault(lv.snapshot, mapContext);
+    if (!mapped.ok) {
+      setSetupState({ kind: 'migration', loading: false, error: mapped.error || 'Could not map legacy data' });
+      return;
+    }
+    const legacyPortfolioIds = new Set((mapped.vault.portfolios || []).map((x) => x.id));
+    const idRes = await fetchLegacyIdentity(supabase, uid);
+    if (!idRes.ok || !idRes.digest) {
+      setSetupState({ kind: 'migration', loading: false, error: idRes.error || 'Could not verify legacy data' });
+      return;
+    }
+    const mirrors = readLegacyMirrors(uid).map((m) => {
+      const raw = m.status === 'unreadable' ? readRawLocalItem(m.key) : null;
+      const previewDropped = m.status === 'ok'
+        ? previewLocalDroppedCount(m.data, `preview:${m.key}`, 'Preview', mapContext.now)
+        : 0;
+      if (m.status !== 'ok') {
+        return {
+          key: m.key, pid: m.pid, status: m.status, data: null, error: m.error, raw,
+          checked: false, matching: false, matchingPid: null, diff: null, deleteChecked: false, previewDropped,
+        };
+      }
+      const matchingPid = legacyPortfolioIds.has(m.pid) ? m.pid : (() => {
+        const hit = (mapped.vault.portfolios || []).find((x) => typeof x.id === 'string' && x.id.toLowerCase() === String(m.pid || '').toLowerCase());
+        return hit ? hit.id : null;
+      })();
+      const matching = !!matchingPid;
+      const diff = matching ? diffMirrorAgainstLegacy(mapped.vault, m.data, matchingPid) : null;
+      return {
+        key: m.key, pid: m.pid, status: m.status, data: m.data, error: m.error, raw,
+        matching, matchingPid, diff, previewDropped,
+        checked: matching,
+        optPrice: matching,
+        optLocalTx: false, optChangedTx: false, optLocalAssets: false, optChangedAssets: false,
+        deleteChecked: false,
+      };
+    });
+    const guestRes = getGuestLocalPortfolio();
+    const guestData = guestRes.status === 'ok' ? guestRes.data : null;
+    const guestRaw = guestRes.status === 'unreadable' ? guestRes.raw : null;
+    const guestPreviewDropped = previewLocalDroppedCount(guestData, 'preview:guest', 'Preview', mapContext.now);
+    const cacheRes = readVaultCache(uid);
+    const cacheGate = cacheRes.status === 'ok'
+      ? { status: 'ok', confirmed: false, ack: false }
+      : cacheRes.status === 'damaged'
+        ? { status: 'damaged', confirmed: false }
+        : null;
+    setSetupState({
+      kind: 'migration', loading: false, step: 'passphrase', busy: false, error: null,
+      cacheGate,
+      snapshot: lv.snapshot, mapContext,
+      vault: mapped.vault, dropped: mapped.dropped || [],
+      apiKeyCount: lv.snapshot.apiKeyCount || 0,
+      mirrors,
+      guest: guestData, guestStatus: guestRes.status, guestRaw, guestPreviewDropped,
+      guestChecked: false, deleteUnchecked: false, guestDeleteChecked: false,
+      passphrase: '', confirmPass: '', recovery: null, recoveryInput: '',
+      backupAck: false,
+      legacyIdentity: {
+        digest: idRes.digest,
+        portfolioIds: idRes.portfolioIds,
+        assetIds: idRes.assetIds,
+        transactionIds: idRes.transactionIds,
+        counts: idRes.counts,
+      },
+    });
+  }, []);
+
+  useEffect(() => {
+    if (authPhase === 'setup' && (!setupState || setupState.kind !== 'setup')) {
+      const uid = userIdRef.current;
+      const now = new Date().toISOString();
+      const mirrors = uid ? readLegacyMirrors(uid).map((m) => {
+        const raw = m.status === 'unreadable' ? readRawLocalItem(m.key) : null;
+        const previewDropped = m.status === 'ok'
+          ? previewLocalDroppedCount(m.data, `preview:${m.key}`, 'Preview', now)
+          : 0;
+        return {
+          key: m.key, pid: m.pid, status: m.status, data: m.data || null, error: m.error, raw, previewDropped,
+          checked: false, matching: false, matchingPid: null, diff: null, deleteChecked: false,
+        };
+      }) : [];
+      const guestRes = getGuestLocalPortfolio();
+      const guestData = guestRes.status === 'ok' ? guestRes.data : null;
+      const guestRaw = guestRes.status === 'unreadable' ? guestRes.raw : null;
+      const guestPreviewDropped = previewLocalDroppedCount(guestData, 'preview:guest', 'Preview', now);
+      const cacheRes = uid ? readVaultCache(uid) : { status: 'absent' };
+      const cacheGate = cacheRes.status === 'ok'
+        ? { status: 'ok', confirmed: false }
+        : cacheRes.status === 'damaged'
+          ? { status: 'damaged', confirmed: false }
+          : null;
+      setSetupState({
+        kind: 'setup', step: 'passphrase', busy: false, error: null,
+        cacheGate,
+        apiKeyCount: bootState?.legacyApiKeyCount || 0,
+        mirrors, guest: guestData, guestStatus: guestRes.status, guestRaw, guestPreviewDropped,
+        guestChecked: false, guestDeleteChecked: false, deleteUnchecked: false,
+        passphrase: '', confirmPass: '', recovery: null, recoveryInput: '',
+      });
+    } else if (authPhase === 'migration' && (!setupState || setupState.kind !== 'migration')) {
+      loadMigrationState();
+    }
+  }, [authPhase]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  const handleDeleteLegacyStartEmpty = useCallback(async () => {
+    const uid = userIdRef.current || userRef.current?.id;
+    if (!uid || !supabase) return;
+    if (!setupState?.backupAck || setupState.busy) return;
+    setSetupState((prev) => (prev ? { ...prev, busy: true, error: null } : prev));
+    const res = await cleanupAfterMigration(supabase, uid);
+    if (!res.ok) {
+      setSetupState((prev) => ({ ...prev, busy: false, error: 'Could not delete all legacy plaintext rows. Retry or sign out.' }));
+      return;
+    }
+    setOverLimitState(null);
+    setLeftoverInfo(null);
+    const cacheRes = readVaultCache(uid);
+    const cacheGate = cacheRes.status === 'ok'
+      ? { status: 'ok', confirmed: false }
+      : cacheRes.status === 'damaged'
+        ? { status: 'damaged', confirmed: false }
+        : null;
+    setSetupState({
+      kind: 'setup', step: 'passphrase', busy: false, error: null,
+      cacheGate,
+      apiKeyCount: 0,
+      mirrors: [], guest: null, guestStatus: 'absent', guestRaw: null, guestPreviewDropped: 0,
+      guestChecked: false, guestDeleteChecked: false, deleteUnchecked: false,
+      passphrase: '', confirmPass: '', recovery: null, recoveryInput: '', backupAck: false,
+    });
+    changePhase('setup');
+  }, [changePhase, setupState]);
+
+  const handleResetVault = useCallback(async () => {
+    if (!window.confirm('Reset vault? This deletes the encrypted cloud copy and local cache on this device.')) return;
+    const uid = userIdRef.current || userRef.current?.id;
+    if (!uid || !supabase) return;
+    const res = await deleteOwnVaultRows(supabase, uid);
+    if (!res.ok) {
+      setBootError({ type: 'reset-partial', message: 'Could not reset vault completely. Retry or sign out.', steps: res.steps });
+      return;
+    }
+    clearVaultCache(uid);
+    setCacheStatusAndRef('absent', null);
+    resetSensitiveState({ keepUser: true });
+    setBootError(null);
+    if (userRef.current) bootUser(userRef.current); else changePhase('checking');
+  }, [resetSensitiveState]);
+
+  const handleDeleteOrphanVault = useCallback(async () => {
+    if (!window.confirm('Set up a new encrypted vault? The existing cloud vault row will be deleted.')) return;
+    await handleResetVault();
+  }, [handleResetVault]);
+
+  const handleRollbackToMigration = useCallback(async () => {
+    if (!window.confirm('Roll back encryption setup and migrate legacy data? This deletes this account\'s encrypted vault and keys, then opens migration. Legacy plaintext rows are untouched.')) return;
+    const uid = userIdRef.current || userRef.current?.id;
+    if (!uid || !supabase) return;
+    const res = await deleteOwnVaultRows(supabase, uid);
+    if (!res.ok) {
+      setBootError({ type: 'reset-partial', message: 'Could not roll back encryption setup completely. Retry or sign out.', steps: res.steps });
+      return;
+    }
+    setBootError(null);
+    resetSensitiveState({ keepUser: true });
+    if (userRef.current) { userRef.current = userRef.current; }
+    changePhase('migration');
+  }, [changePhase, resetSensitiveState]);
+
+  const handleRetryBootAfterDelete = useCallback(async () => {
+    const uid = userIdRef.current || userRef.current?.id;
+    if (!uid || !supabase) { handleRetryBoot(); return; }
+    const res = await deleteOwnVaultRows(supabase, uid);
+    if (!res.ok) {
+      setBootError({ type: 'reset-partial', message: 'Could not delete vault rows completely. Retry or sign out.', steps: res.steps });
+      return;
+    }
+    clearVaultCache(uid);
+    setCacheStatusAndRef('absent', null);
+    resetSensitiveState({ keepUser: true });
+    setBootError(null);
+    if (userRef.current) bootUser(userRef.current); else changePhase('checking');
+  }, [bootUser, changePhase, resetSensitiveState]);
+
+  const handleRetryBoot = useCallback(() => {
+    if (authFallbackBlockedRef.current && resolveAuthRef.current) {
+      resolveAuthRef.current();
+      return;
+    }
+    if (userRef.current) bootUser(userRef.current);
+  }, [bootUser]);
+
+  // ─── Incomplete-setup cached Restore ─────────────────────────────────────
+
+  const handleIncompleteRestoreSubmit = useCallback(async () => {
+    const m = incompleteRestore;
+    if (!m || m.busy || !m.mode || m.overLimit) return;
+    const uid = userIdRef.current || userRef.current?.id;
+    if (!uid || !supabase) return;
+    const credType = m.credType || 'passphrase';
+    const cred = m.cred || '';
+    if (!cred.trim()) return;
+    const epoch = epochRef.current;
+    setIncompleteRestore((cur) => cur ? { ...cur, busy: true, error: null, wrapMismatch: false, damagedCopy: false } : cur);
+
+    // 1. Re-read and validate the cached copy (cached keys validated before KDF).
+    const cacheRes = readVaultCache(uid);
+    if (cacheRes.status !== 'ok') {
+      setCacheStatusAndRef(cacheRes.status, null);
+      if (cacheRes.status === 'damaged') setCacheDamagedNotice(true);
+      setIncompleteRestore((cur) => cur ? { ...cur, busy: false, error: cacheRes.status === 'damaged' ? 'The local encrypted backup on this device is damaged.' : 'No local encrypted backup is available.' } : cur);
+      return;
+    }
+    const cache = cacheRes.cache;
+    const cachedKeysVal = validateVaultKeysRow(cache.keys, uid);
+    if (!cachedKeysVal.ok) {
+      setCacheStatusAndRef('damaged', null);
+      setCacheDamagedNotice(true);
+      setIncompleteRestore((cur) => cur ? { ...cur, busy: false, error: 'The local encrypted backup on this device is damaged.' } : cur);
+      return;
+    }
+    const cachedKeys = cachedKeysVal.keys;
+    const pending = !!cache.pending;
+
+    // 2. Fetch fresh validated server vault_keys for the wrap-mismatch rule.
+    const kv = await fetchVaultKeys(supabase, uid);
+    if (epoch !== epochRef.current) return;
+    if (!kv.ok) {
+      setIncompleteRestore((cur) => cur ? { ...cur, busy: false, error: kv.offline ? 'Could not reach sync service. Retry.' : (kv.error || 'Could not verify vault keys') } : cur);
+      return;
+    }
+    if (!kv.row) {
+      setIncompleteRestore(null);
+      handleRetryBoot();
+      return;
+    }
+    const freshKeysVal = validateVaultKeysRow(kv.row, uid);
+    if (!freshKeysVal.ok) {
+      setIncompleteRestore(null);
+      setBootError({ type: 'vault-unavailable', message: freshKeysVal.error });
+      changePhase('unlock');
+      return;
+    }
+    const freshKeys = freshKeysVal.keys;
+    const wrapsMatch = keysWrapEqual(cachedKeys, freshKeys);
+    const useKeys = wrapsMatch ? cachedKeys : freshKeys;
+
+    // 3. Derive KEK from the appropriate row and unwrap DEK.
+    const credErrMsg = credType === 'recovery' ? 'Wrong recovery code or damaged key data' : 'Wrong passphrase or damaged key data';
+    let dek = null;
+    try {
+      let raw;
+      if (credType === 'recovery') {
+        let norm;
+        try { norm = normalizeRecoveryCode(cred); } catch { throw new Error('bad-cred'); }
+        const kek = await deriveKek(norm, useKeys.recovery_salt, useKeys.iterations, useKeys.key_version);
+        raw = await unwrapDek(useKeys.recovery_wrapped_dek, useKeys.recovery_nonce, kek, recoveryAad(uid, useKeys.key_version));
+      } else {
+        const kek = await deriveKek(cred, useKeys.salt, useKeys.iterations, useKeys.key_version);
+        raw = await unwrapDek(useKeys.wrapped_dek, useKeys.wrapped_nonce, kek, dekAad(uid, useKeys.key_version));
+      }
+      try { dek = await importDekKey(raw); } finally { raw.fill(0); }
+    } catch {
+      if (epoch !== epochRef.current) return;
+      setIncompleteRestore((cur) => cur ? { ...cur, busy: false, error: credErrMsg } : cur);
+      return;
+    }
+    if (epoch !== epochRef.current) return;
+
+    // 4. Decrypt cached snapshot at cached.version/AAD with the cache cap + validate.
+    let newVault = null;
+    try {
+      const dec = await decryptVault(cache.nonce, cache.ciphertext, dek, vaultAad(uid, cache.version), { maxCiphertextChars: MAX_CACHE_CIPHERTEXT_CHARS });
+      const val = validateVault(dec);
+      if (!val.ok) throw new Error('invalid');
+      newVault = val.vault;
+    } catch {
+      newVault = null;
+    }
+    if (epoch !== epochRef.current) return;
+    if (!newVault) {
+      if (!wrapsMatch) {
+        setIncompleteRestore((cur) => cur ? { ...cur, busy: false, wrapMismatch: true, error: 'The vault keys changed on another device and this cached copy cannot be decrypted with them. Download the local copy with its cached credentials, or choose Migrate or Set up a new vault.' } : cur);
+      } else {
+        setCacheStatusAndRef('damaged', null);
+        setCacheDamagedNotice(true);
+        setIncompleteRestore((cur) => cur ? { ...cur, busy: false, damagedCopy: true, error: 'The cached copy is damaged and could not be decrypted or validated.' } : cur);
+      }
+      return;
+    }
+
+    const baseV = cache.baseVersion;
+    const version = baseV + 1;
+    const profile = normalizeProfilePrefs(cache.profile);
+    const ownedLocalKeys = Array.isArray(cache.ownedLocalKeys) ? [...cache.ownedLocalKeys] : [];
+    const priorRefs = [];
+    const addPrior = (r) => {
+      if (!r || !r.version || !r.nonce || !r.sha256) return;
+      if (priorRefs.some((x) => refsEqualRef(x, r))) return;
+      priorRefs.push({ version: r.version, nonce: r.nonce, sha256: r.sha256 });
+    };
+    if (pending) { addPrior(cache.lastSent); addPrior(cache.base); } else { addPrior(cache.base); }
+
+    // 5. Budget check: fresh snapshot at cached.baseVersion + 1 with fresh nonce/AAD.
+    let snap;
+    try {
+      snap = await encryptVault(newVault, dek, vaultAad(uid, version));
+    } catch (e) {
+      if (epoch !== epochRef.current) return;
+      if (String(e?.message || '').includes('plaintext exceeds')) {
+        setIncompleteRestore((cur) => cur ? { ...cur, busy: false, overLimit: { stage: 'plaintext', resume: 'insert', vault: newVault, keys: sessionRef.current.keys || freshKeys, baseVersion: baseV, base: cache.base || null, pending, priorRefs, dek, cached: cache, profileDirty: !!cache.profileDirty } } : cur);
+      } else {
+        setIncompleteRestore((cur) => cur ? { ...cur, busy: false, error: e?.message || 'Could not encrypt vault' } : cur);
+      }
+      return;
+    }
+    if (snap.ciphertext.length > MAX_CIPHERTEXT_CHARS) {
+      setIncompleteRestore((cur) => cur ? { ...cur, busy: false, overLimit: { stage: 'ciphertext', resume: 'insert', vault: newVault, keys: sessionRef.current.keys || freshKeys, baseVersion: baseV, base: cache.base || null, pending, priorRefs, dek, cached: cache, profileDirty: !!cache.profileDirty } } : cur);
+      return;
+    }
+    const snapshot = { version, nonce: snap.nonce, ciphertext: snap.ciphertext };
+    const sentRef = { version, nonce: snap.nonce, sha256: await sha256Hex(snap.ciphertext) };
+    if (epoch !== epochRef.current) return;
+    const insertPrior = priorRefs.filter((r) => !refsEqualRef(r, sentRef));
+
+    // 6. Set refs/lastSent and durable pending cache before the insert.
+    sessionRef.current = { dekKey: dek, keys: freshKeys };
+    vaultRef.current = newVault;
+    baseVersionRef.current = baseV;
+    baseRef.current = cache.base || null;
+    lastSentRef.current = sentRef;
+    pendingSnapshotRef.current = { ...snapshot, editSeq: editSeqRef.current, baseVersion: baseV };
+    dirtyRef.current = pending;
+    unsentRef.current = false;
+    cleanSnapshotRef.current = pending ? null : { version: cache.version, nonce: cache.nonce, ciphertext: cache.ciphertext };
+    ownedLocalKeysRef.current = ownedLocalKeys;
+    profilePrefsRef.current = profile;
+    profileDirtyRef.current = !!cache.profileDirty;
+    writePendingCacheDoc(snapshot, { baseVersion: baseV, base: cache.base || null, lastSent: sentRef });
+
+    const finishPending = (overlay, bV, bRef, lRef, snapObj) => {
+      setIncompleteRestore(null);
+      finishUnlocked({
+        uid, vault: newVault, keysRow: sessionRef.current.keys || freshKeys, baseVersion: bV, base: bRef || null,
+        cacheClean: null, profileDirty: !!cache.profileDirty, serverPrefs: profile, cache,
+      });
+      baseVersionRef.current = bV;
+      baseRef.current = bRef || null;
+      lastSentRef.current = lRef || null;
+      pendingSnapshotRef.current = snapObj ? { ...snapObj, editSeq: editSeqRef.current, baseVersion: bV } : null;
+      dirtyRef.current = !!snapObj;
+      cleanSnapshotRef.current = null;
+      setOverlayState(overlay);
+    };
+    const finishRestored = (bV, bRef, snapObj) => {
+      setIncompleteRestore(null);
+      finishUnlocked({
+        uid, vault: newVault, keysRow: sessionRef.current.keys || freshKeys, baseVersion: bV, base: bRef,
+        cacheClean: snapObj, profileDirty: !!cache.profileDirty, serverPrefs: profile, cache,
+      });
+    };
+
+    const res = await insertVaultSnapshot(supabase, uid, baseV, snapshot, insertPrior, sessionRef.current);
+    if (epoch !== epochRef.current) return;
+    if (res.status === 'saved') {
+      finishRestored(version, sentRef, snapshot);
+      return;
+    }
+    if (res.status === 'prior_matched' && res.server) {
+      const serverRef = res.server;
+      baseVersionRef.current = serverRef.version;
+      baseRef.current = serverRef;
+      const v3 = serverRef.version + 1;
+      let snap3 = null;
+      let overStage = null;
+      let encErr = null;
+      try {
+        snap3 = await encryptVault(newVault, dek, vaultAad(uid, v3));
+      } catch (e) {
+        if (String(e?.message || '').includes('plaintext exceeds')) overStage = 'plaintext';
+        else encErr = e?.message || 'Could not encrypt vault';
+      }
+      if (epoch !== epochRef.current) return;
+      if (encErr) {
+        setIncompleteRestore((cur) => cur ? { ...cur, busy: false, error: encErr } : cur);
+        return;
+      }
+      if (!overStage && snap3 && snap3.ciphertext.length > MAX_CIPHERTEXT_CHARS) overStage = 'ciphertext';
+      if (overStage) {
+        if (snap3) {
+          lastSentRef.current = null;
+          pendingSnapshotRef.current = { version: v3, nonce: snap3.nonce, ciphertext: snap3.ciphertext, editSeq: editSeqRef.current, baseVersion: serverRef.version, overLimit: true };
+          writePendingCacheDoc({ version: v3, nonce: snap3.nonce, ciphertext: snap3.ciphertext }, { baseVersion: serverRef.version, base: serverRef, lastSent: null });
+        } else {
+          lastSentRef.current = null;
+          pendingSnapshotRef.current = null;
+        }
+        setIncompleteRestore((cur) => cur ? { ...cur, busy: false, overLimit: { stage: overStage, resume: 'save', vault: newVault, keys: sessionRef.current.keys || freshKeys, baseVersion: serverRef.version, base: serverRef, pending: true, priorRefs: [], dek, cached: cache, profileDirty: !!cache.profileDirty } } : cur);
+        return;
+      }
+      const snapshot3 = { version: v3, nonce: snap3.nonce, ciphertext: snap3.ciphertext };
+      const ref3 = { version: v3, nonce: snap3.nonce, sha256: await sha256Hex(snap3.ciphertext) };
+      if (epoch !== epochRef.current) return;
+      lastSentRef.current = ref3;
+      pendingSnapshotRef.current = { ...snapshot3, editSeq: editSeqRef.current, baseVersion: serverRef.version };
+      dirtyRef.current = true;
+      cleanSnapshotRef.current = null;
+      writePendingCacheDoc(snapshot3, { baseVersion: serverRef.version, base: serverRef, lastSent: ref3 });
+      const res3 = await saveVault(supabase, uid, serverRef.version, snapshot3, ref3, sessionRef.current);
+      if (epoch !== epochRef.current) return;
+      if (res3.status === 'saved') {
+        finishRestored(v3, ref3, snapshot3);
+      } else if (res3.status === 'conflict') {
+        finishPending({ type: 'conflict', serverVersion: res3.serverVersion || v3 }, serverRef.version, serverRef, ref3, snapshot3);
+      } else if (res3.status === 'missing') {
+        finishPending({ type: 'missing' }, serverRef.version, serverRef, ref3, snapshot3);
+      } else if (res3.status === 'rekeyed') {
+        finishPending({ type: 'rekeyed' }, serverRef.version, serverRef, ref3, snapshot3);
+      } else if (res3.status === 'terminal') {
+        finishPending({ type: 'terminal', error: res3.error || 'Sync authorization failed' }, serverRef.version, serverRef, ref3, snapshot3);
+      } else {
+        if (res3.offline) setOfflineFlag(true);
+        finishPending({ type: 'error', error: res3.error || 'Sync failed. Retry or sign out.', offline: !!res3.offline }, serverRef.version, serverRef, ref3, snapshot3);
+      }
+      return;
+    }
+    if (res.status === 'conflict') {
+      finishPending({ type: 'conflict', serverVersion: res.serverVersion || version }, baseV, cache.base || null, sentRef, snapshot);
+    } else if (res.status === 'missing') {
+      finishPending({ type: 'missing' }, baseV, cache.base || null, sentRef, snapshot);
+    } else if (res.status === 'rekeyed') {
+      finishPending({ type: 'rekeyed' }, baseV, cache.base || null, sentRef, snapshot);
+    } else if (res.status === 'terminal') {
+      finishPending({ type: 'terminal', error: res.error || 'Sync authorization failed' }, baseV, cache.base || null, sentRef, snapshot);
+    } else {
+      if (res.offline) setOfflineFlag(true);
+      finishPending({ type: 'error', error: res.offline ? 'Could not reach sync service. Retry.' : (res.error || 'Could not restore vault. Retry.'), offline: !!res.offline }, baseV, cache.base || null, sentRef, snapshot);
+    }
+  }, [changePhase, finishUnlocked, handleRetryBoot, incompleteRestore, keysWrapEqual, setOfflineFlag, setOverlayState, writePendingCacheDoc]);
+
+  const handleOpenIncompleteOverLimit = useCallback(() => {
+    const ov = incompleteRestore?.overLimit;
+    if (!ov) return;
+    const uid = userIdRef.current || userRef.current?.id;
+    if (!uid) return;
+    const cache = ov.cached;
+    const keysRow = ov.keys;
+    const pending = !!ov.pending;
+    const intent = ov.resume === 'save'
+      ? { mode: 'missing', keysRow, extraPriorRefs: ov.base ? [ov.base] : [], viaSave: true }
+      : { mode: 'missing', keysRow, extraPriorRefs: ov.priorRefs || [], viaSave: false };
+    sessionRef.current = { dekKey: ov.dek, keys: keysRow };
+    vaultRef.current = ov.vault;
+    ownedLocalKeysRef.current = Array.isArray(cache.ownedLocalKeys) ? [...cache.ownedLocalKeys] : [];
+    profilePrefsRef.current = normalizeProfilePrefs(cache.profile);
+    profileDirtyRef.current = !!cache.profileDirty;
+    setIncompleteRestore(null);
+    finishUnlocked({
+      uid, vault: ov.vault, keysRow, baseVersion: ov.baseVersion, base: ov.base || null,
+      cacheClean: null, profileDirty: !!cache.profileDirty,
+      serverPrefs: normalizeProfilePrefs(cache.profile), cache,
+    });
+    baseVersionRef.current = ov.baseVersion;
+    baseRef.current = ov.base || null;
+    if (ov.resume === 'save') {
+      lastSentRef.current = null;
+      pendingSnapshotRef.current = null;
+      dirtyRef.current = true;
+      cleanSnapshotRef.current = null;
+    } else if (pending) {
+      lastSentRef.current = cache.lastSent || null;
+      pendingSnapshotRef.current = { version: cache.version, nonce: cache.nonce, ciphertext: cache.ciphertext, editSeq: editSeqRef.current, baseVersion: cache.baseVersion, overLimit: true };
+      dirtyRef.current = true;
+      cleanSnapshotRef.current = null;
+    } else {
+      lastSentRef.current = null;
+      pendingSnapshotRef.current = null;
+      dirtyRef.current = false;
+      cleanSnapshotRef.current = { version: cache.version, nonce: cache.nonce, ciphertext: cache.ciphertext };
+    }
+    overLimitIntentRef.current = intent;
+    overLimitResumeRef.current = null;
+    setOverLimitState({ type: 'over-limit', stage: ov.stage, intent });
+    setOverlayState(null);
+  }, [finishUnlocked, incompleteRestore, setOverlayState]);
+
+  const reconcileKeysUpdate = async (uid, fields, expected, sentPayload) => {
+    const kr = await fetchVaultKeys(supabase, uid);
+    if (!kr.ok) return { status: 'error', error: kr.error || 'Could not verify vault keys' };
+    if (!kr.row) return { status: 'missing-keys' };
+    const v = validateVaultKeysRow(kr.row, uid);
+    if (!v.ok) return { status: 'error', error: v.error || 'Vault unavailable' };
+    const keys = v.keys;
+    const equal = Object.keys(fields).every((k) => keys[k] === sentPayload[k]);
+    if (equal && keys.wrap_seq === expected + 1) return { status: 'ok', keys };
+    return { status: 'changed', keys };
+  };
+
+  const submitVaultKeysUpdate = async (uid, fields, expected) => {
+    let res = await updateVaultKeys(supabase, uid, fields, expected);
+    if (res.ok) return { status: 'ok', keys: res.keys };
+    const transient = (r) => !!r && !r.ok && (r.conflict || r.offline || (typeof r.status === 'number' && r.status >= 500));
+    if (res.invalidPayload || !transient(res)) return { status: 'error', error: res.error || 'Could not update vault keys' };
+    if (!res.conflict) {
+      // Ambiguous transport/5xx: retry the same payload and expected wrap_seq once.
+      res = await updateVaultKeys(supabase, uid, fields, expected);
+      if (res.ok) return { status: 'ok', keys: res.keys };
+      if (res.invalidPayload || !transient(res)) return { status: 'error', error: res.error || 'Could not update vault keys' };
+    }
+    const rec = await reconcileKeysUpdate(uid, fields, expected, fields);
+    if (rec.status === 'changed') return rec;
+    return rec;
+  };
+
+  const unwrapSettingsCredential = async (uid, keys) => {
+    const pass = settingsCurrentPass;
+    const rec = settingsCurrentRecovery;
+    if (!pass && !rec) throw new Error('Enter your current passphrase or recovery code');
+    if (pass) {
+      const kek = await deriveKek(pass, keys.salt, keys.iterations, keys.key_version);
+      return await unwrapDek(keys.wrapped_dek, keys.wrapped_nonce, kek, dekAad(uid, keys.key_version));
+    }
+    const kek = await deriveKek(normalizeRecoveryCode(rec), keys.recovery_salt, keys.iterations, keys.key_version);
+    return await unwrapDek(keys.recovery_wrapped_dek, keys.recovery_nonce, kek, recoveryAad(uid, keys.key_version));
+  };
+
+  const verifySettingsCredentialOnRow = async (uid, keys) => {
+    try {
+      const raw = await unwrapSettingsCredential(uid, keys);
+      const cur = await exportDekBytes(sessionRef.current.dekKey);
+      const same = bytesEqual(raw, cur);
+      raw.fill(0); cur.fill(0);
+      if (!same) return { ok: false, error: 'Vault keys changed on another device and no longer match this vault.' };
+      return { ok: true };
+    } catch {
+      return { ok: false, error: settingsCurrentPass ? 'Wrong passphrase or damaged key data' : 'Wrong recovery code or damaged key data' };
+    }
+  };
+
+  const handleChangePassphrase = useCallback(async () => {
+    if (settingsBusy) return;
+    const uid = userIdRef.current;
+    let keysNow = sessionRef.current.keys;
+    if (!uid || !keysNow) return;
+    const check = validateNewPassphrase(settingsNewPass, settingsNewConfirm);
+    if (!check.ok) { setSettingsError(check.error); return; }
+    setSettingsBusy(true); setSettingsError(null); setSettingsMsg(null);
+    try {
+      let raw;
+      try {
+        raw = await unwrapSettingsCredential(uid, keysNow);
+      } catch (e) {
+        setSettingsError(e?.message?.includes('Enter your current') ? e.message : (settingsCurrentPass ? 'Wrong passphrase or damaged key data' : 'Wrong recovery code or damaged key data'));
+        return;
+      }
+      const salt = randB64(16);
+      const kekNew = await deriveKek(check.normalized, salt, keysNow.iterations, keysNow.key_version);
+      const wrapped = await wrapDek(raw, kekNew, dekAad(uid, keysNow.key_version));
+      raw.fill(0);
+      const fields = { salt, wrapped_dek: wrapped.wrapped, wrapped_nonce: wrapped.nonce };
+      let updatedKeys = null;
+      for (let attempt = 0; attempt < 2; attempt++) {
+        const rec = await submitVaultKeysUpdate(uid, fields, keysNow.wrap_seq);
+        if (rec.status === 'ok') { updatedKeys = rec.keys; break; }
+        if (rec.status === 'missing-keys') { setOverlayState({ type: 'missing-keys' }); return; }
+        if (rec.status === 'error') { setSettingsError(rec.error || 'Could not verify vault keys'); return; }
+        if (rec.status === 'changed') {
+          const ver = await verifySettingsCredentialOnRow(uid, rec.keys);
+          if (!ver.ok) { setSettingsError(ver.error || 'Vault keys changed on another device. Verify your current credential and try again.'); return; }
+          keysNow = rec.keys;
+          sessionRef.current.keys = rec.keys;
+          refreshCachedKeys(rec.keys);
+          continue;
+        }
+        setSettingsError('Could not update passphrase');
+        return;
+      }
+      if (!updatedKeys) { setSettingsError('Vault keys changed on another device. Check your current passphrase and try again.'); return; }
+      sessionRef.current.keys = updatedKeys;
+      refreshCachedKeys(updatedKeys);
+      setSettingsCurrentPass(''); setSettingsCurrentRecovery(''); setSettingsNewPass(''); setSettingsNewConfirm('');
+      setSettingsMsg('Passphrase changed. Old passphrases may still unlock offline copies already cached on other devices.');
+    } catch (e) {
+      setSettingsError(e?.message || 'Could not change passphrase');
+    } finally {
+      setSettingsBusy(false);
+    }
+  }, [settingsBusy, settingsCurrentPass, settingsCurrentRecovery, settingsNewPass, settingsNewConfirm, refreshCachedKeys, setOverlayState]);
+
+  const verifyCurrentCredential = useCallback(async () => {
+    const uid = userIdRef.current;
+    const keys = sessionRef.current.keys;
+    if (!uid || !keys) return { ok: false, error: 'Vault is locked' };
+    const pass = settingsCurrentPass;
+    const rec = settingsCurrentRecovery;
+    if (!pass && !rec) return { ok: false, error: 'Enter your current passphrase or recovery code' };
+    try {
+      if (pass) {
+        const kek = await deriveKek(pass, keys.salt, keys.iterations, keys.key_version);
+        const raw = await unwrapDek(keys.wrapped_dek, keys.wrapped_nonce, kek, dekAad(uid, keys.key_version));
+        raw.fill(0);
+      } else {
+        const kek = await deriveKek(normalizeRecoveryCode(rec), keys.recovery_salt, keys.iterations, keys.key_version);
+        const raw = await unwrapDek(keys.recovery_wrapped_dek, keys.recovery_nonce, kek, recoveryAad(uid, keys.key_version));
+        raw.fill(0);
+      }
+      return { ok: true };
+    } catch {
+      return { ok: false, error: rec && !pass ? 'Wrong recovery code or damaged key data' : 'Wrong passphrase or damaged key data' };
+    }
+  }, [settingsCurrentPass, settingsCurrentRecovery]);
+
+  const handleGenerateNewRecovery = useCallback(async () => {
+    if (settingsBusy) return;
+    setSettingsError(null); setSettingsMsg(null);
+    const v = await verifyCurrentCredential();
+    if (!v.ok) { setSettingsError(v.error); return; }
+    setSettingsRecoveryDraft(generateRecoveryCode());
+    setSettingsRecoveryReentry('');
+  }, [settingsBusy, verifyCurrentCredential]);
+
+  const handleSaveNewRecovery = useCallback(async () => {
+    if (settingsBusy || !sessionRef.current.keys || !settingsRecoveryDraft) return;
+    const uid = userIdRef.current;
+    let keysNow = sessionRef.current.keys;
+    let reentry;
+    try { reentry = normalizeRecoveryCode(settingsRecoveryReentry || ''); }
+    catch { setSettingsError('Invalid recovery code'); return; }
+    if (reentry !== settingsRecoveryDraft) { setSettingsError('Recovery code does not match'); return; }
+    if (!uid || !keysNow) return;
+    setSettingsBusy(true); setSettingsError(null); setSettingsMsg(null);
+    try {
+      const raw = await exportDekBytes(sessionRef.current.dekKey);
+      const recoverySalt = randB64(16);
+      const recKek = await deriveKek(settingsRecoveryDraft, recoverySalt, keysNow.iterations, keysNow.key_version);
+      const wrapped = await wrapDek(raw, recKek, recoveryAad(uid, keysNow.key_version));
+      raw.fill(0);
+      const fields = { recovery_salt: recoverySalt, recovery_wrapped_dek: wrapped.wrapped, recovery_nonce: wrapped.nonce };
+      let updatedKeys = null;
+      for (let attempt = 0; attempt < 2; attempt++) {
+        const rec = await submitVaultKeysUpdate(uid, fields, keysNow.wrap_seq);
+        if (rec.status === 'ok') { updatedKeys = rec.keys; break; }
+        if (rec.status === 'missing-keys') { setOverlayState({ type: 'missing-keys' }); return; }
+        if (rec.status === 'error') { setSettingsError(rec.error || 'Could not verify vault keys'); return; }
+        if (rec.status === 'changed') {
+          const ver = await verifySettingsCredentialOnRow(uid, rec.keys);
+          if (!ver.ok) { setSettingsError(ver.error || 'Vault keys changed on another device. Verify your credential and try again.'); return; }
+          keysNow = rec.keys;
+          sessionRef.current.keys = rec.keys;
+          refreshCachedKeys(rec.keys);
+          continue;
+        }
+        setSettingsError('Could not update recovery code');
+        return;
+      }
+      if (!updatedKeys) { setSettingsError('Vault keys changed on another device. Verify your credential and try again.'); return; }
+      sessionRef.current.keys = updatedKeys;
+      refreshCachedKeys(updatedKeys);
+      setSettingsRecoveryDraft(null);
+      setSettingsRecoveryReentry('');
+      setSettingsCurrentPass('');
+      setSettingsCurrentRecovery('');
+      setSettingsMsg('Recovery code updated. The old recovery code no longer works.');
+    } catch (e) {
+      setSettingsError(e?.message || 'Could not update recovery code');
+    } finally {
+      setSettingsBusy(false);
+    }
+  }, [settingsBusy, settingsCurrentPass, settingsCurrentRecovery, settingsRecoveryDraft, settingsRecoveryReentry, refreshCachedKeys, setOverlayState]);
+
+  // Forced reset flow after recovery unlock
+  const handleForceResetContinue = useCallback(() => {
+    if (forceBusy) return;
+    const check = validateNewPassphrase(forcePass, forceConfirm);
+    if (!check.ok) { setForceError(check.error); return; }
+    setForceError(null);
+    setForceRecoveryNew(generateRecoveryCode());
+    setForceRecoveryInput('');
+    setForceStep('recovery');
+  }, [forceBusy, forcePass, forceConfirm]);
+
+  const handleForceResetSubmit = useCallback(async () => {
+    if (forceBusy) return;
+    const pending = forceResetPending;
+    const fr = forceResetRef.current;
+    if (!pending || !fr) return;
+    const uid = userIdRef.current;
+    const dek = pending.dek || sessionRef.current.dekKey;
+    const keysRow = pending.keysRow || sessionRef.current.keys;
+    if (!uid || !dek || !keysRow) return;
+    const check = validateNewPassphrase(forcePass, forceConfirm);
+    if (!check.ok) { setForceError(check.error); return; }
+    let recNorm;
+    try { recNorm = normalizeRecoveryCode(forceRecoveryInput || ''); }
+    catch { setForceError('Invalid recovery code'); return; }
+    if (!forceRecoveryNew || recNorm !== forceRecoveryNew) { setForceError('Recovery code does not match'); return; }
+    setForceBusy(true); setForceError(null);
+
+    const completeAfterKeysWritten = async (updatedKeys, fallbackDek) => {
+      try {
+        const vr = await fetchVault(supabase, uid);
+        if (!vr.ok) {
+          forceSendRef.current = true;
+          setForceError(vr.offline ? 'Could not reach sync service. Retry to continue.' : (vr.error || 'Could not reach sync service'));
+          return;
+        }
+        if (!vr.row) {
+          forceKeysWrittenRef.current = null;
+          forceSendRef.current = null;
+          const baseArgs = (pending && pending.args) || {};
+          const vaultForMissing = baseArgs.vault || vaultRef.current;
+          if (!vaultForMissing) { setForceError('Vault data is missing'); return; }
+          forceResetRef.current = null;
+          setForceResetPending(null);
+          setForcePass(''); setForceConfirm(''); setForceRecoveryNew(null); setForceRecoveryInput(''); setForceStep('passphrase');
+          finishUnlocked({
+            uid, vault: vaultForMissing, keysRow: updatedKeys,
+            baseVersion: baseArgs.baseVersion ?? baseVersionRef.current,
+            base: baseArgs.base ?? baseRef.current,
+            cacheClean: null, profileDirty: false,
+            serverPrefs: clientProfileRef.current || { dark_mode: false, display_currency: 'EUR' },
+            cache: cacheRef.current,
+          });
+          setOverlayState({ type: 'missing' });
+          return;
+        }
+        let dec;
+        try {
+          dec = await decryptVault(vr.row.nonce, vr.row.ciphertext, sessionRef.current.dekKey || fallbackDek, vaultAad(uid, vr.row.version));
+        } catch { setForceError('Server vault could not be decrypted'); return; }
+        const val = validateVault(dec);
+        if (!val.ok) { setForceError(val.error || 'Invalid vault'); return; }
+        const ref = { version: vr.row.version, nonce: vr.row.nonce, sha256: await sha256Hex(vr.row.ciphertext) };
+        const cleanSnap = { version: vr.row.version, nonce: vr.row.nonce, ciphertext: vr.row.ciphertext };
+        forceResetRef.current = null;
+        forceKeysWrittenRef.current = null;
+        forceSendRef.current = null;
+        setForceResetPending(null);
+        setForcePass(''); setForceConfirm(''); setForceRecoveryNew(null); setForceRecoveryInput(''); setForceStep('passphrase');
+        finishUnlocked({
+          uid, vault: val.vault, keysRow: updatedKeys, baseVersion: vr.row.version,
+          base: ref, cacheClean: cleanSnap, profileDirty: false,
+          serverPrefs: clientProfileRef.current || { dark_mode: false, display_currency: 'EUR' },
+          cache: cacheRef.current,
+        });
+      } catch (e) {
+        setForceError(e?.message || 'Could not complete reset');
+      }
+    };
+
+    try {
+      if (forceKeysWrittenRef.current) {
+        await completeAfterKeysWritten(sessionRef.current.keys || keysRow, dek);
+        return;
+      }
+      const raw = await exportDekBytes(dek);
+      const salt = randB64(16);
+      const recoverySalt = randB64(16);
+      const passKek = await deriveKek(check.normalized, salt, keysRow.iterations, keysRow.key_version);
+      const passWrap = await wrapDek(raw, passKek, dekAad(uid, keysRow.key_version));
+      const recKek = await deriveKek(recNorm, recoverySalt, keysRow.iterations, keysRow.key_version);
+      const recWrap = await wrapDek(raw, recKek, recoveryAad(uid, keysRow.key_version));
+      raw.fill(0);
+      const fields = {
+        salt,
+        wrapped_dek: passWrap.wrapped,
+        wrapped_nonce: passWrap.nonce,
+        recovery_salt: recoverySalt,
+        recovery_wrapped_dek: recWrap.wrapped,
+        recovery_nonce: recWrap.nonce,
+      };
+      const expected = keysRow.wrap_seq;
+      const rec = await submitVaultKeysUpdate(uid, fields, expected);
+      let updatedKeys = null;
+      if (rec.status === 'ok') updatedKeys = rec.keys;
+      else if (rec.status === 'missing-keys') { setOverlayState({ type: 'missing-keys' }); return; }
+      else if (rec.status === 'error') { setForceError(rec.error || 'Could not verify vault keys'); return; }
+      else {
+        try {
+          const nk = rec.keys;
+          const kek = await deriveKek(normalizeRecoveryCode(unlockRecovery), nk.recovery_salt, nk.iterations, nk.key_version);
+          const rawKey = await unwrapDek(nk.recovery_wrapped_dek, nk.recovery_nonce, kek, recoveryAad(uid, nk.key_version));
+          let newDek;
+          try { newDek = await importDekKey(rawKey); } finally { rawKey.fill(0); }
+          forceResetRef.current.keysRow = nk;
+          setForceResetPending((prev) => prev ? { ...prev, keysRow: nk, dek: newDek } : prev);
+          sessionRef.current.keys = nk;
+          sessionRef.current.dekKey = newDek;
+          setForceError('Vault keys changed on another device. Confirm your new passphrase and recovery code again.');
+        } catch {
+          setForceError('Vault keys changed on another device and your recovery code no longer validates.');
+        }
+        return;
+      }
+      sessionRef.current.keys = updatedKeys;
+      refreshCachedKeys(updatedKeys);
+      forceKeysWrittenRef.current = true;
+      forceResetRef.current.keysRow = updatedKeys;
+      setForceResetPending((prev) => prev ? { ...prev, keysRow: updatedKeys } : prev);
+      await completeAfterKeysWritten(updatedKeys, dek);
+    } catch (e) {
+      setForceError(e?.message || 'Could not complete reset');
+    } finally {
+      setForceBusy(false);
+    }
+  }, [forceBusy, forceResetPending, forcePass, forceConfirm, forceRecoveryNew, forceRecoveryInput, refreshCachedKeys, finishUnlocked, setOverlayState]);
+
+  const handleOverLimitClose = useCallback(() => {
+    const ov = overlayRef.current;
+    if (ov && ov.type === 'over-limit' && ov.intent) overLimitResumeRef.current = ov.intent;
+    setOverlayState(null);
+  }, [setOverlayState]);
+
+  const handleCleanupLeftover = useCallback(async () => {
+    const uid = userIdRef.current;
+    if (!uid) return;
+    const res = await cleanupAfterMigration(supabase, uid);
+    if (res.ok) setLeftoverInfo(null);
+    else {
+      setLeftoverInfo({ kind: 'loading' });
+      await checkLeftovers(uid);
+    }
+  }, [checkLeftovers]);
+
+  const handleGuestDiscardDamaged = useCallback(() => {
+    const ok = window.confirm('This deletes the unreadable local data permanently; have you downloaded a copy?');
+    if (!ok) return;
+    try { localStorage.removeItem(LS_KEY); } catch { /* ignore */ }
+    guestStoreDamagedRef.current = false;
+    guestRawRef.current = null;
+    guestWriteArmedRef.current = true;
+    setGuestDamaged(false);
+    setTransactions([]); setSelectedAssets({}); setHiddenAssets(new Set());
+    guestStateRef.current = { transactions: [], selectedAssets: {}, hiddenAssets: new Set(), displayCurrency: 'EUR', viewStates: defaultViewStates(), colorIdx: 0 };
+  }, []);
+
+  const handleCredModalSubmit = useCallback(async () => {
+    const m = credModal;
+    if (!m) return;
+    const uid = userIdRef.current || userRef.current?.id;
+    const credType = m.credType || 'passphrase';
+    const cred = m.cred || '';
+    if (m.mode === 'download') {
+      await handleCachedDownload(credType, cred);
+      return;
+    }
+    if (m.mode === 'recreate-cred') {
+      const uidC = uid;
+      if (!uidC) return;
+      let keysVal;
+      try {
+        const kv = await fetchVaultKeys(supabase, uidC);
+        if (!kv.ok) {
+          setCredModal((cur) => cur ? { ...cur, error: kv.offline ? 'Could not reach sync service. Retry.' : (kv.error || 'Could not verify vault keys') } : cur);
+          return;
+        }
+        if (!kv.row) { setOverlayState({ type: 'missing-keys' }); setCredModal(null); return; }
+        keysVal = validateVaultKeysRow(kv.row, uidC);
+        if (!keysVal.ok) {
+          setOverlayState({ type: 'vault-unavailable', error: keysVal.error });
+          setCredModal(null);
+          return;
+        }
+      } catch {
+        setCredModal((cur) => cur ? { ...cur, error: 'Could not reach sync service. Retry.' } : cur);
+        return;
+      }
+      try {
+        const k = keysVal.keys;
+        const kek = credType === 'recovery'
+          ? await deriveKek(normalizeRecoveryCode(cred), k.recovery_salt, k.iterations, k.key_version)
+          : await deriveKek(cred, k.salt, k.iterations, k.key_version);
+        const raw = credType === 'recovery'
+          ? await unwrapDek(k.recovery_wrapped_dek, k.recovery_nonce, kek, recoveryAad(uidC, k.key_version))
+          : await unwrapDek(k.wrapped_dek, k.wrapped_nonce, kek, dekAad(uidC, k.key_version));
+        const dek = await importDekKey(raw);
+        raw.fill(0);
+        // If a cached copy exists and decrypts with this DEK, prefer its vault contents.
+        const cacheRes = readVaultCache(uidC);
+        if (cacheRes.status === 'ok') {
+          try {
+            const dec = await decryptVault(cacheRes.cache.nonce, cacheRes.cache.ciphertext, dek, vaultAad(uidC, cacheRes.cache.version), { maxCiphertextChars: MAX_CACHE_CIPHERTEXT_CHARS });
+            const val = validateVault(dec);
+            if (val.ok) vaultRef.current = val.vault;
+          } catch { /* cache belongs to a different DEK; keep in-memory vault */ }
+        }
+        sessionRef.current = { dekKey: dek, keys: k };
+        refreshCachedKeys(k);
+        const vrCheck = await fetchVault(supabase, uidC);
+        if (vrCheck.ok && vrCheck.row) {
+          try {
+            const dec2 = await decryptVault(vrCheck.row.nonce, vrCheck.row.ciphertext, dek, vaultAad(uidC, vrCheck.row.version));
+            if (!validateVault(dec2).ok) throw new Error('invalid');
+          } catch {
+            setOverlayState({ type: 'rekeyed' });
+            setCredModal(null);
+            return;
+          }
+        }
+        await recreateWithKeys(uidC, k);
+        setCredModal(null);
+      } catch (e) {
+        const msg = e?.message === 'Invalid recovery code'
+          ? 'Invalid recovery code'
+          : (credType === 'recovery' ? 'Wrong recovery code or damaged key data' : 'Wrong passphrase or damaged key data');
+        setCredModal((cur) => cur ? { ...cur, error: msg } : cur);
+      }
+    }
+  }, [credModal, handleCachedDownload, recreateWithKeys, refreshCachedKeys, setOverlayState]);
+
+  const renderCredModal = () => (credModal ? (
+
+        <div className="fixed inset-0 z-[85] flex items-start justify-center pt-[12vh] bg-black/50 backdrop-blur-sm overflow-y-auto" role="dialog" aria-modal="true" aria-label={credModal.mode === 'recreate-cred' ? 'Confirm vault credentials' : 'Download local copy'}>
+          <div className="bg-white dark:bg-slate-800 rounded-[2rem] shadow-2xl w-full max-w-sm mx-4 p-6 space-y-4 mb-8 max-h-[85vh] overflow-y-auto">
+            <div className="flex items-center justify-between">
+              <h3 className="text-xs font-bold uppercase tracking-widest text-blue-600">
+                {credModal.mode === 'recreate-cred' ? 'Confirm vault credentials' : credModal.downloaded ? 'Local copy downloaded' : 'Download local copy'}
+              </h3>
+              <button onClick={() => setCredModal(null)} aria-label="Close" className="text-slate-400 hover:text-slate-600 dark:hover:text-slate-300 p-1"><X className="w-5 h-5" /></button>
+            </div>
+            {credModal.downloaded ? (
+              <>
+                <p className="text-xs text-slate-500 dark:text-slate-400">Your decrypted local backup has been downloaded as JSON.</p>
+                <button onClick={() => setCredModal(null)} className="w-full py-2.5 rounded-xl bg-slate-100 dark:bg-slate-700 text-slate-700 dark:text-slate-200 text-sm font-bold">Stay</button>
+                {credModal.stage === 'cache-mismatch' && (
+                  <button onClick={handleCacheDiscardContinue} className="w-full py-2 rounded-xl bg-rose-50 dark:bg-rose-900/20 text-rose-600 text-xs font-bold">Discard local copy and continue with server copy</button>
+                )}
+              </>
+            ) : (
+              <>
+                <p className="text-xs text-slate-500 dark:text-slate-400">
+                  {credModal.mode === 'recreate-cred'
+                    ? 'The server vault keys changed on another device. Re-enter a current credential to verify the new keys before recreating the cloud copy from this device.'
+                    : 'Enter the passphrase or recovery code for this cached copy to decrypt and download it.'}
+                </p>
+                <div className="flex gap-2">
+                  <button
+                    type="button"
+                    aria-pressed={(credModal.credType || 'passphrase') === 'passphrase'}
+                    onClick={() => setCredModal((m) => m ? { ...m, credType: 'passphrase', cred: '', error: null } : m)}
+                    className={`flex-1 py-1.5 rounded-lg text-xs font-bold ${(credModal.credType || 'passphrase') === 'passphrase' ? 'bg-blue-600 text-white' : 'bg-slate-100 dark:bg-slate-700 text-slate-500'}`}
+                  >Passphrase</button>
+                  <button
+                    type="button"
+                    aria-pressed={credModal.credType === 'recovery'}
+                    onClick={() => setCredModal((m) => m ? { ...m, credType: 'recovery', cred: '', error: null } : m)}
+                    className={`flex-1 py-1.5 rounded-lg text-xs font-bold ${credModal.credType === 'recovery' ? 'bg-blue-600 text-white' : 'bg-slate-100 dark:bg-slate-700 text-slate-500'}`}
+                  >Recovery code</button>
+                </div>
+                {(credModal.credType || 'passphrase') === 'passphrase' ? (
+                  <input
+                    type="password"
+                    autoFocus
+                    autoComplete="current-password"
+                    aria-label="Passphrase for this cached copy"
+                    value={credModal.cred || ''}
+                    onChange={(e) => setCredModal((m) => m ? { ...m, cred: e.target.value, error: null } : m)}
+                    onKeyDown={(e) => { if (e.key === 'Enter' && (credModal.cred || '').trim()) handleCredModalSubmit(); }}
+                    placeholder="Passphrase"
+                    className="w-full bg-slate-100 dark:bg-slate-700 rounded-xl px-3 py-2.5 text-sm outline-none focus:ring-2 focus:ring-blue-500"
+                  />
+                ) : (
+                  <input
+                    autoFocus
+                    autoComplete="off"
+                    autoCapitalize="none"
+                    spellCheck={false}
+                    aria-label="Recovery code for this cached copy"
+                    value={credModal.cred || ''}
+                    onChange={(e) => setCredModal((m) => m ? { ...m, cred: e.target.value, error: null } : m)}
+                    onKeyDown={(e) => { if (e.key === 'Enter' && (credModal.cred || '').trim()) handleCredModalSubmit(); }}
+                    placeholder="Recovery code"
+                    className="w-full bg-slate-100 dark:bg-slate-700 rounded-xl px-3 py-2.5 text-sm font-mono outline-none focus:ring-2 focus:ring-blue-500"
+                  />
+                )}
+                {credModal.error && <p role="alert" className="text-xs font-bold text-rose-500">{credModal.error}</p>}
+                <button
+                  onClick={handleCredModalSubmit}
+                  disabled={!(credModal.cred || '').trim()}
+                  className="w-full py-2.5 rounded-xl bg-blue-600 text-white text-sm font-bold disabled:opacity-40"
+                >
+                  {credModal.mode === 'recreate-cred' ? 'Verify and recreate' : 'Download local copy'}
+                </button>
+                {credModal.mode !== 'recreate-cred' && credModal.stage === 'cache-mismatch' && (
+                  <button onClick={handleCacheDiscardContinue} className="w-full py-2 rounded-xl bg-rose-50 dark:bg-rose-900/20 text-rose-600 text-xs font-bold">Discard local copy</button>
+                )}
+              </>
+            )}
+          </div>
+        </div>
+
+  ) : null);
+
+  const renderAuthFrame = (title, children) => (
+    <div className={`min-h-screen bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100 font-sans p-4 md:p-8 flex items-center justify-center${dark ? ' dark' : ''}`}>
+      <div className="w-full max-w-lg bg-white dark:bg-slate-900 rounded-3xl shadow-xl border border-slate-200 dark:border-slate-700 p-5 sm:p-6 space-y-5 max-h-[calc(100vh-2rem)] overflow-y-auto">
+        <div className="flex items-center gap-3">
+          <div className="bg-blue-600 p-2 rounded-xl">
+            <ShieldCheck className="text-white w-5 h-5" />
+          </div>
+          <h1 className="text-lg font-black tracking-tight">{title}</h1>
+        </div>
+        {children}
+        {renderCredModal()}
+      </div>
+    </div>
+  );
+
+  const setupMirrorsList = (st) => {
+    const okMirrors = (st.mirrors || []).filter((m) => m.status === 'ok');
+    const uncheckedDeleteKeys = [
+      ...okMirrors.filter((m) => !m.checked).map((m) => m.key),
+      ...(st.guestStatus === 'ok' && !st.guestChecked ? ['investo-portfolio'] : []),
+    ];
+    const hasAnyLocal = okMirrors.length > 0 || (st.mirrors || []).some((m) => m.status !== 'ok')
+      || st.guestStatus === 'ok' || st.guestStatus === 'unreadable';
+    return (
+      <div className="space-y-2">
+        <p className="text-[11px] font-bold text-slate-500 dark:text-slate-400">
+          Local unencrypted data on this browser — may belong to another account or an earlier sign-in
+        </p>
+        {!hasAnyLocal && <p className="text-xs text-slate-400">No local data found.</p>}
+        {(st.mirrors || []).map((m) => {
+          if (m.matching && m.diff) {
+            const d = m.diff;
+            return (
+              <div key={m.key} className="text-xs bg-slate-50 dark:bg-slate-800 rounded-xl p-2.5 space-y-1.5">
+                <label className="flex items-start gap-2">
+                  <input
+                    type="checkbox"
+                    checked={!!m.checked}
+                    onChange={(e) => setSetupState((prev) => ({
+                      ...prev,
+                      mirrors: prev.mirrors.map((x) => x.key === m.key ? { ...x, checked: e.target.checked } : x),
+                    }))}
+                    className="mt-0.5"
+                  />
+                  <span className="flex-1 break-all">
+                    <span className="font-bold block">Local mirror for legacy portfolio {String(m.pid).slice(0, 8)} — local differences</span>
+                    <span className="text-slate-400">Mirrors are snapshots of the active portfolio written only when exactly one portfolio was checked; they carry no per-transaction portfolioId and may be older than cloud data.</span>
+                  </span>
+                </label>
+                <div className="pl-6 space-y-1 text-[11px] text-slate-500 dark:text-slate-400">
+                  <label className="flex items-start gap-2">
+                    <input type="checkbox" checked={!!m.optPrice} onChange={(e) => setSetupState((prev) => ({ ...prev, mirrors: prev.mirrors.map((x) => x.key === m.key ? { ...x, optPrice: e.target.checked } : x) }))} className="mt-0.5" />
+                    <span>Include {d.priceOverrides?.length || 0} local price override{d.priceOverrides?.length === 1 ? '' : 's'} (default include)</span>
+                  </label>
+                  <label className="flex items-start gap-2">
+                    <input type="checkbox" checked={!!m.optLocalTx} onChange={(e) => setSetupState((prev) => ({ ...prev, mirrors: prev.mirrors.map((x) => x.key === m.key ? { ...x, optLocalTx: e.target.checked } : x) }))} className="mt-0.5" />
+                    <span>Include {d.localOnlyTransactions?.length || 0} local-only transaction{d.localOnlyTransactions?.length === 1 ? '' : 's'} — present on this device, absent in the cloud — may have been deleted elsewhere or be older (default unchecked)</span>
+                  </label>
+                  <label className="flex items-start gap-2">
+                    <input type="checkbox" checked={!!m.optLocalAssets} onChange={(e) => setSetupState((prev) => ({ ...prev, mirrors: prev.mirrors.map((x) => x.key === m.key ? { ...x, optLocalAssets: e.target.checked } : x) }))} className="mt-0.5" />
+                    <span>Include {d.localOnlyAssets?.length || 0} local-only asset{d.localOnlyAssets?.length === 1 ? '' : 's'} — present on this device, absent in the cloud — may have been deleted elsewhere or be older (default unchecked)</span>
+                  </label>
+                  <label className="flex items-start gap-2">
+                    <input type="checkbox" checked={!!m.optChangedTx} onChange={(e) => setSetupState((prev) => ({ ...prev, mirrors: prev.mirrors.map((x) => x.key === m.key ? { ...x, optChangedTx: e.target.checked } : x) }))} className="mt-0.5" />
+                    <span>Use local version for {d.changedTransactions?.length || 0} changed transaction{d.changedTransactions?.length === 1 ? '' : 's'} (default keep cloud; the local copy may be older)</span>
+                  </label>
+                  <label className="flex items-start gap-2">
+                    <input type="checkbox" checked={!!m.optChangedAssets} onChange={(e) => setSetupState((prev) => ({ ...prev, mirrors: prev.mirrors.map((x) => x.key === m.key ? { ...x, optChangedAssets: e.target.checked } : x) }))} className="mt-0.5" />
+                    <span>Use local asset details for {d.changedAssets?.length || 0} changed asset{d.changedAssets?.length === 1 ? '' : 's'} (default keep cloud)</span>
+                  </label>
+                  <p>{d.localOnlyTransactions?.length || 0} local-only transactions · {d.changedTransactions?.length || 0} changed · {d.priceOverrides?.length || 0} price overrides · {d.localOnlyAssets?.length || 0} local-only assets · {d.changedAssets?.length || 0} changed assets. Missing legacy transactions are retained; local copy may be older than cloud data.</p>
+                </div>
+              </div>
+            );
+          }
+          if (m.status !== 'ok') {
+            return (
+              <div key={m.key} className="text-xs bg-slate-50 dark:bg-slate-800 rounded-xl p-2.5 space-y-1.5">
+                <div className="flex items-start gap-2">
+                  <input type="checkbox" disabled className="mt-0.5" />
+                  <span className="flex-1 break-all">
+                    <span className="font-bold block">{m.key}</span>
+                    <span className="text-slate-400">unreadable — can only be deleted{m.error ? ` (${m.error})` : ''}</span>
+                  </span>
+                </div>
+                {m.raw != null && (
+                  <button
+                    onClick={() => downloadTextFile(`${m.key}-raw.txt`, m.raw, 'text/plain')}
+                    className="ml-6 text-[11px] font-bold text-slate-500 hover:text-slate-700 underline"
+                  >Download local copy</button>
+                )}
+                <label className="flex items-start gap-2 pl-6 text-[11px] text-slate-500 dark:text-slate-400">
+                  <input type="checkbox" checked={!!m.deleteChecked} onChange={(e) => setSetupState((prev) => ({ ...prev, mirrors: prev.mirrors.map((x) => x.key === m.key ? { ...x, deleteChecked: e.target.checked } : x) }))} className="mt-0.5" />
+                  <span>Delete {m.key} after success (explicit confirmation)</span>
+                </label>
+              </div>
+            );
+          }
+          return (
+            <label key={m.key} className="flex items-start gap-2 text-xs bg-slate-50 dark:bg-slate-800 rounded-xl p-2.5">
+              <input
+                type="checkbox"
+                checked={!!m.checked}
+                onChange={(e) => setSetupState((prev) => ({
+                  ...prev,
+                  mirrors: prev.mirrors.map((x) => x.key === m.key ? { ...x, checked: e.target.checked } : x),
+                }))}
+                className="mt-0.5"
+              />
+              <span className="flex-1 break-all">
+                <span className="font-bold block">{m.key}</span>
+                <span className="text-slate-400">
+                  {`${(m.data?.transactions || []).length} transactions — ${(m.data?.selectedAssets ? Object.keys(m.data.selectedAssets).length : 0)} assets${st.kind === 'migration' ? ' · non-matching mirror, default unchecked, importable; may belong to another account' : ' · imported as an extra portfolio; may belong to another account'}`}
+                  {(m.previewDropped || 0) > 0 ? ` · ${m.previewDropped} invalid row${m.previewDropped === 1 ? '' : 's'} will be dropped` : ''}
+                </span>
+              </span>
+            </label>
+          );
+        })}
+        {st.guestStatus === 'unreadable' ? (
+          <div className="text-xs bg-slate-50 dark:bg-slate-800 rounded-xl p-2.5 space-y-1.5">
+            <div className="flex items-start gap-2">
+              <input type="checkbox" disabled className="mt-0.5" />
+              <span className="flex-1">
+                <span className="font-bold block">Guest portfolio in this browser (investo-portfolio)</span>
+                <span className="text-slate-400">unreadable — can only be deleted</span>
+              </span>
+            </div>
+            <button
+              onClick={() => downloadTextFile('investo-guest-raw.txt', st.guestRaw ?? '', 'text/plain')}
+              className="ml-6 text-[11px] font-bold text-slate-500 hover:text-slate-700 underline"
+            >Download local copy</button>
+            <label className="flex items-start gap-2 pl-6 text-[11px] text-slate-500 dark:text-slate-400">
+              <input type="checkbox" checked={!!st.guestDeleteChecked} onChange={(e) => setSetupState((prev) => ({ ...prev, guestDeleteChecked: e.target.checked }))} className="mt-0.5" />
+              <span>Delete investo-portfolio after success (explicit confirmation)</span>
+            </label>
+          </div>
+        ) : st.guestStatus === 'ok' ? (
+          <label className="flex items-start gap-2 text-xs bg-slate-50 dark:bg-slate-800 rounded-xl p-2.5">
+            <input
+              type="checkbox"
+              checked={!!st.guestChecked}
+              onChange={(e) => setSetupState((prev) => ({ ...prev, guestChecked: e.target.checked }))}
+              className="mt-0.5"
+            />
+            <span className="flex-1">
+              <span className="font-bold block">Guest portfolio in this browser (investo-portfolio)</span>
+              <span className="text-slate-400">
+                {(st.guest?.transactions || []).length} transactions — default unchecked; may belong to another account
+                {(st.guestPreviewDropped || 0) > 0 ? ` · ${st.guestPreviewDropped} invalid row${st.guestPreviewDropped === 1 ? '' : 's'} will be dropped` : ''}
+              </span>
+            </span>
+          </label>
+        ) : null}
+        {uncheckedDeleteKeys.length > 0 && (
+          <label className="flex items-start gap-2 text-xs text-slate-500 dark:text-slate-400">
+            <input
+              type="checkbox"
+              checked={!!st.deleteUnchecked}
+              onChange={(e) => setSetupState((prev) => ({ ...prev, deleteUnchecked: e.target.checked }))}
+              className="mt-0.5"
+            />
+            <span>Also delete unchecked local copies after success (explicit confirmation for: <span className="font-mono break-all">{uncheckedDeleteKeys.join(', ')}</span>)</span>
+          </label>
+        )}
+      </div>
+    );
+  };
+
+  const renderSetupWizard = (st) => {
+    const previewDropped = (st.dropped?.length || 0)
+      + (st.mirrors || []).filter((m) => m.checked && m.status === 'ok').reduce((n, m) => n + (m.previewDropped || 0), 0)
+      + (st.guestChecked && st.guestStatus === 'ok' ? (st.guestPreviewDropped || 0) : 0);
+    return (
+    <div className="space-y-4">
+      {st.loading && <div className="flex items-center gap-2 text-xs font-bold text-slate-400"><Loader2 className="w-4 h-4 animate-spin" /> Loading…</div>}
+      {!st.loading && (st.triage ? (
+        <div className="rounded-2xl border border-rose-200 dark:border-rose-800 bg-rose-50 dark:bg-rose-950 p-3 space-y-2">
+          <p className="text-xs font-black text-rose-700 dark:text-rose-300">Vault setup needs attention</p>
+          <p className="text-xs text-rose-700 dark:text-rose-300">{st.triage.message}</p>
+          <p className="text-[11px] text-rose-700 dark:text-rose-300">Legacy plaintext data and local copies were left untouched.</p>
+          <button onClick={handleSetupTriageRetry} className="w-full py-2.5 rounded-xl bg-blue-600 text-white text-sm font-bold">Retry</button>
+          <button onClick={signOut} className="w-full py-2 rounded-xl bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 text-xs font-bold">Sign out</button>
+        </div>
+      ) : (
+        <>
+          {st.cacheGate && st.cacheGate.status === 'ok' && !st.cacheGate.confirmed && (
+            <div className="rounded-2xl border border-amber-200 dark:border-amber-800 bg-amber-50 dark:bg-amber-950 p-3 space-y-2">
+              <p className="text-xs font-black text-amber-700 dark:text-amber-300">Local encrypted backup on this device</p>
+              <p className="text-[11px] text-amber-700 dark:text-amber-300">A valid encrypted local backup already exists on this device. Continuing will overwrite it. Download a copy first if you may need it.</p>
+              <button onClick={() => setCredModal({ mode: 'download', credType: 'passphrase', cred: '', error: null })} className="w-full py-2 rounded-xl bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-200 text-xs font-bold">Download local copy</button>
+              <button onClick={handleSetupCacheOverwrite} className="w-full py-2.5 rounded-xl bg-amber-600 text-white text-xs font-bold">Overwrite local backup and continue</button>
+            </div>
+          )}
+          {st.cacheGate && st.cacheGate.status === 'damaged' && (
+            <div className="rounded-2xl border border-rose-200 dark:border-rose-800 bg-rose-50 dark:bg-rose-950 p-3 space-y-2">
+              <p className="text-xs font-black text-rose-700 dark:text-rose-300">Local encrypted backup is damaged</p>
+              <p className="text-[11px] text-rose-700 dark:text-rose-300">The local encrypted backup on this device is damaged. It will not be overwritten or deleted without your confirmation. Confirm deletion before continuing.</p>
+              <button onClick={handleSetupDeleteDamagedCache} className="w-full py-2 rounded-xl bg-rose-600 text-white text-xs font-bold">Delete damaged local backup</button>
+            </div>
+          )}
+          {st.apiKeyCount > 0 && (
+            <p className="text-amber-600 dark:text-amber-400 font-bold">{st.apiKeyCount === 1 ? '1 API key will stop working.' : `${st.apiKeyCount} API keys will stop working.`} API keys are unavailable for end-to-end encrypted accounts.</p>
+          )}
+          {st.kind === 'migration' && (
+            <div className="space-y-2 text-xs text-slate-500 dark:text-slate-400">
+              <p>Your existing plaintext data will be encrypted on this device and uploaded as a single encrypted vault.</p>
+              {st.dropped?.length > 0 && (
+                <div>
+                  <p className="font-bold text-amber-600 dark:text-amber-400">{st.dropped.length} invalid legacy row{st.dropped.length === 1 ? '' : 's'} will be dropped:</p>
+                  <ul className="max-h-28 overflow-auto list-disc pl-5">
+                    {st.dropped.slice(0, 20).map((d, i) => (
+                      <li key={i}>{d.kind || d.type || 'row'}: {d.reason || d.error || 'invalid'}</li>
+                    ))}
+                    {st.dropped.length > 20 && <li>…and {st.dropped.length - 20} more (download a backup for the full list)</li>}
+                  </ul>
+                </div>
+              )}
+              <p>Local mirrors (investo-portfolio-*): mirrors are snapshots of the active portfolio written only when exactly one portfolio was checked; they carry no per-transaction portfolioId and may be older than cloud data. Local-only transactions/assets default unchecked; price overrides default include; changed rows default keep the cloud value. {st.mirrors?.some((m) => m.status === 'ok') ? '' : 'No matching local mirrors found.'}</p>
+              {previewDropped > 0 && (
+                <p className="font-bold text-amber-600 dark:text-amber-400">{previewDropped} invalid row{previewDropped === 1 ? '' : 's'} will be dropped.</p>
+              )}
+            </div>
+          )}
+          {st.step === 'passphrase' && (
+            <>
+              <p className="text-xs text-slate-500 dark:text-slate-400">
+                Your passphrase encrypts your portfolio. The server never sees it. Losing both your passphrase and recovery code makes the vault unrecoverable. Deleting your Google account and signing up again with the same email yields a new account, so the old vault and passphrase cannot be recovered.
+              </p>
+              <input
+                type="password"
+                autoComplete="new-password"
+                aria-label="New passphrase"
+                disabled={st.busy}
+                value={st.passphrase || ''}
+                onChange={(e) => setSetupState((prev) => ({ ...prev, passphrase: e.target.value, error: null }))}
+                onKeyDown={(e) => { if (e.key === 'Enter' && !st.busy && !(st.cacheGate && !st.cacheGate.confirmed)) handleSetupAction(); }}
+                placeholder="Passphrase (12+ characters)"
+                className="w-full bg-slate-100 dark:bg-slate-800 rounded-xl px-3 py-2.5 text-sm outline-none focus:ring-2 focus:ring-blue-500 disabled:opacity-50"
+              />
+              <input
+                type="password"
+                autoComplete="new-password"
+                aria-label="Confirm new passphrase"
+                disabled={st.busy}
+                value={st.confirmPass ?? ''}
+                onChange={(e) => setSetupState((prev) => ({ ...prev, confirmPass: e.target.value, error: null }))}
+                onKeyDown={(e) => { if (e.key === 'Enter' && !st.busy && !(st.cacheGate && !st.cacheGate.confirmed)) handleSetupAction(); }}
+                placeholder="Confirm passphrase"
+                className="w-full bg-slate-100 dark:bg-slate-800 rounded-xl px-3 py-2.5 text-sm outline-none focus:ring-2 focus:ring-blue-500 disabled:opacity-50"
+              />
+              <p className="text-[11px] text-slate-400">Use at least 12 characters (up to 1024). Leading and trailing spaces count — the passphrase is not trimmed. A long passphrase is harder to guess if the wrapped key is stolen.</p>
+              {setupMirrorsList(st)}
+              {previewDropped > 0 && (
+                <p className="text-xs font-bold text-amber-600 dark:text-amber-400">{previewDropped} invalid row{previewDropped === 1 ? '' : 's'} will be dropped.</p>
+              )}
+              <p className="text-[11px] text-slate-400">{st.kind === 'setup' ? (st.guestChecked || (st.mirrors || []).some((m) => m.checked && m.status === 'ok') ? 'Selected local data will be imported.' : 'No local data selected — an empty Default portfolio will be created.') : 'Matching local mirrors are merged into legacy portfolios; other selected local data imports as extra portfolios.'}</p>
+              <button
+                disabled={st.busy || (st.cacheGate && !st.cacheGate.confirmed)}
+                onClick={handleSetupAction}
+                className="w-full py-2.5 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-sm font-bold disabled:opacity-50"
+              >
+                {st.kind === 'migration' ? 'Continue migration' : 'Continue'}
+              </button>
+            </>
+          )}
+          {st.step === 'recovery' && (
+            <>
+              <p className="text-xs font-bold text-slate-600 dark:text-slate-300">Save this recovery code. It is shown only once.</p>
+              <code aria-label="Recovery code" className="block text-center text-base sm:text-lg leading-relaxed font-black tracking-widest bg-slate-100 dark:bg-slate-800 rounded-xl p-3 select-all break-all">
+                {st.recovery.match(/.{1,4}/g)?.join(' ')}
+              </code>
+              <p className="text-[11px] text-slate-400">Re-enter the recovery code to confirm you saved it.</p>
+              <input
+                autoComplete="off"
+                autoCapitalize="none"
+                spellCheck={false}
+                aria-label="Re-enter recovery code"
+                disabled={st.busy}
+                value={st.recoveryInput || ''}
+                onChange={(e) => setSetupState((prev) => ({ ...prev, recoveryInput: e.target.value, error: null }))}
+                onKeyDown={(e) => { if (e.key === 'Enter' && !st.busy && !(st.cacheGate && !st.cacheGate.confirmed)) handleSetupAction(); }}
+                placeholder="Re-enter recovery code"
+                className="w-full bg-slate-100 dark:bg-slate-800 rounded-xl px-3 py-2.5 text-sm font-mono outline-none focus:ring-2 focus:ring-blue-500 disabled:opacity-50"
+              />
+              <button
+                disabled={st.busy || (st.cacheGate && !st.cacheGate.confirmed)}
+                onClick={handleSetupAction}
+                className="w-full py-2.5 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-sm font-bold disabled:opacity-50 flex items-center justify-center gap-2"
+              >
+                {st.busy && <Loader2 className="w-4 h-4 animate-spin" />}
+                {st.kind === 'migration' ? 'Migrate to encrypted vault' : 'Create encrypted vault'}
+              </button>
+              <button
+                disabled={st.busy}
+                onClick={() => setSetupState((prev) => ({ ...prev, step: 'passphrase', recovery: null, recoveryInput: '', error: null }))}
+                className="w-full py-2 rounded-xl bg-slate-100 dark:bg-slate-800 text-slate-500 text-xs font-bold"
+              >
+                Back
+              </button>
+            </>
+          )}
+          {st.error && <p role="alert" className="text-xs font-bold text-rose-500">{st.error}</p>}
+          {overLimitState && (
+            <div className="rounded-2xl border border-rose-200 dark:border-rose-800 bg-rose-50 dark:bg-rose-950 p-3 space-y-2">
+              <p className="text-xs font-black text-rose-700 dark:text-rose-300">Vault too large</p>
+              <p className="text-[11px] text-rose-700 dark:text-rose-300">The vault exceeds the encryption/sync size limit. Your imported options are editable; download a backup, reduce the selected local data, or delete the legacy plaintext rows and start an empty vault.</p>
+              <button
+                onClick={() => {
+                  if (st.kind === 'migration') {
+                    const payload = {
+                      legacySnapshot: st.snapshot,
+                      mappedVault: st.vault,
+                      droppedRows: st.dropped || [],
+                      mirrors: (st.mirrors || []).map((m) => ({ key: m.key, status: m.status, data: m.data, raw: m.raw })),
+                      guest: st.guestStatus === 'ok' ? st.guest : (st.guestStatus === 'unreadable' ? st.guestRaw : null),
+                    };
+                    const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' });
+                    const url = URL.createObjectURL(blob);
+                    const a = document.createElement('a'); a.href = url; a.download = 'investo-legacy-migration-preview.json';
+                    document.body.appendChild(a); a.click(); a.remove(); setTimeout(() => URL.revokeObjectURL(url), 1000);
+                  } else {
+                    const payload = { mirrors: (st.mirrors || []).map((m) => ({ key: m.key, status: m.status, data: m.data, raw: m.raw })), guest: st.guestStatus === 'unreadable' ? st.guestRaw : st.guest };
+                    const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' });
+                    const url = URL.createObjectURL(blob);
+                    const a = document.createElement('a'); a.href = url; a.download = 'investo-local-import-preview.json';
+                    document.body.appendChild(a); a.click(); a.remove(); setTimeout(() => URL.revokeObjectURL(url), 1000);
+                  }
+                }}
+                className="w-full py-2 rounded-xl bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-200 text-xs font-bold"
+              >Download backup</button>
+              <button
+                onClick={() => { setOverLimitState(null); setSetupState((prev) => ({ ...prev, step: 'passphrase', error: null })); }}
+                className="w-full py-2 rounded-xl bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-200 text-xs font-bold"
+              >Adjust import options</button>
+              {st.kind === 'migration' && (
+                <div className="space-y-2">
+                  <label className="flex items-start gap-2 text-[11px] text-rose-700 dark:text-rose-300">
+                    <input type="checkbox" checked={!!st.backupAck} onChange={(e) => setSetupState((prev) => ({ ...prev, backupAck: e.target.checked }))} className="mt-0.5" />
+                    <span>I downloaded a backup of the legacy plaintext data shown above.</span>
+                  </label>
+                  <button
+                    disabled={!st.backupAck}
+                    onClick={handleDeleteLegacyStartEmpty}
+                    className="w-full py-2 rounded-xl bg-rose-600 text-white text-xs font-bold disabled:opacity-40"
+                  >Delete legacy plaintext rows and set up an empty vault</button>
+                </div>
+              )}
+            </div>
+          )}
+          <button onClick={signOut} className="w-full py-2 text-xs font-bold text-slate-400 hover:text-slate-600">Sign out</button>
+        </>
+      ))}
+    </div>
+    );
+  };
+
+  const renderUnlockScreen = () => {
+    const be = bootError;
+    const hasCacheOk = cacheStatusRef.current === 'ok';
+    const hasCacheDamaged = cacheStatusRef.current === 'damaged';
+    const openDownload = () => setCredModal({ mode: 'download', credType: 'passphrase', cred: '', error: null });
+    if (be?.type === 'unsupported') {
+      return renderAuthFrame('Unsupported browser', (
+        <div className="space-y-3 text-xs text-slate-500 dark:text-slate-400">
+          <p>Unsupported browser: this app needs Web Crypto, CompressionStream, and DecompressionStream to encrypt and decrypt your vault. Use a supported browser to migrate, or sign out to keep using guest mode. Legacy plaintext rows are left untouched.</p>
+          <button onClick={signOut} className="w-full py-2.5 rounded-xl bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-200 text-sm font-bold">Sign out</button>
+        </div>
+      ));
+    }
+    if (be?.type === 'unreachable') {
+      return renderAuthFrame('Could not reach sync service', (
+        <div className="space-y-3 text-xs text-slate-500 dark:text-slate-400">
+          <p>Could not reach sync service. Check your connection and try again.</p>
+          <button onClick={handleRetryBoot} className="w-full py-2.5 rounded-xl bg-blue-600 text-white text-sm font-bold">Retry</button>
+          {hasCacheOk && <button onClick={openDownload} className="w-full py-2 rounded-xl bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-200 text-xs font-bold">Download local copy</button>}
+          <button onClick={signOut} className="w-full py-2 rounded-xl bg-slate-100 dark:bg-slate-800 text-slate-500 text-xs font-bold">Sign out</button>
+        </div>
+      ));
+    }
+    if (be?.type === 'vault-unavailable' || be?.type === 'missing-keys') {
+      return renderAuthFrame('Vault unavailable', (
+        <div className="space-y-3 text-xs text-slate-500 dark:text-slate-400">
+          <p>{be?.message || 'Vault unavailable'}</p>
+          <p>Vault key data is missing or unsupported. You can download a local copy if a valid cache exists, reset the vault, or sign out.</p>
+          {hasCacheOk && (
+            <button onClick={openDownload} className="w-full py-2.5 rounded-xl bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-200 text-sm font-bold">Download local copy</button>
+          )}
+          {hasCacheDamaged && (
+            <>
+              <p className="text-amber-600 dark:text-amber-400 font-bold">The local encrypted backup on this device is damaged.</p>
+              <button onClick={handleDeleteDamagedCache} className="w-full py-2 rounded-xl bg-rose-50 dark:bg-rose-900/20 text-rose-600 text-xs font-bold">Delete damaged local backup</button>
+            </>
+          )}
+          {bootState?.hasLegacyPortfolios && (
+            <button onClick={handleRollbackToMigration} className="w-full py-2.5 rounded-xl bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-200 text-sm font-bold">Roll back encryption setup and migrate legacy data</button>
+          )}
+          <button onClick={handleResetVault} className="w-full py-2.5 rounded-xl bg-rose-600 text-white text-sm font-bold">Reset vault</button>
+          <button onClick={signOut} className="w-full py-2 rounded-xl bg-slate-100 dark:bg-slate-800 text-slate-500 text-xs font-bold">Sign out</button>
+        </div>
+      ));
+    }
+    if (be?.type === 'format-corrupted') {
+      return renderAuthFrame('Vault format not supported / corrupted', (
+        <div className="space-y-3 text-xs text-slate-500 dark:text-slate-400">
+          <p>Vault format not supported / corrupted: {be.message || 'the stored vault could not be validated.'}</p>
+          {vaultRef.current && (
+            <button onClick={() => exportVaultBackup(vaultRef.current)} className="w-full py-2.5 rounded-xl bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-200 text-sm font-bold">Download backup</button>
+          )}
+          {hasCacheOk && (
+            <button onClick={openDownload} className="w-full py-2.5 rounded-xl bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-200 text-sm font-bold">Download local copy</button>
+          )}
+          {hasCacheDamaged && (
+            <button onClick={handleDeleteDamagedCache} className="w-full py-2 rounded-xl bg-rose-50 dark:bg-rose-900/20 text-rose-600 text-xs font-bold">Delete damaged local backup</button>
+          )}
+          {bootState?.hasLegacyPortfolios && (
+            <button onClick={handleRollbackToMigration} className="w-full py-2.5 rounded-xl bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-200 text-sm font-bold">Roll back encryption setup and migrate legacy data</button>
+          )}
+          <button onClick={handleResetVault} className="w-full py-2.5 rounded-xl bg-rose-600 text-white text-sm font-bold">Reset vault</button>
+          <button onClick={signOut} className="w-full py-2 rounded-xl bg-slate-100 dark:bg-slate-800 text-slate-500 text-xs font-bold">Sign out</button>
+        </div>
+      ));
+    }
+    if (be?.type === 'reset-partial') {
+      return renderAuthFrame('Vault reset incomplete', (
+        <div className="space-y-3 text-xs text-slate-500 dark:text-slate-400">
+          <p>{be.message || 'Could not reset vault completely. Retry or sign out.'}</p>
+          <button onClick={handleRetryBootAfterDelete} className="w-full py-2.5 rounded-xl bg-blue-600 text-white text-sm font-bold">Retry</button>
+          {hasCacheOk && <button onClick={openDownload} className="w-full py-2 rounded-xl bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-200 text-xs font-bold">Download local copy</button>}
+          <button onClick={signOut} className="w-full py-2 rounded-xl bg-slate-100 dark:bg-slate-800 text-slate-500 text-xs font-bold">Sign out</button>
+        </div>
+      ));
+    }
+    if (be?.type === 'vault-missing') {
+      return renderAuthFrame('Vault data is missing', (
+        <div className="space-y-3 text-xs text-slate-500 dark:text-slate-400">
+          <p>Vault data is missing. No cloud copy exists on the server for this account, so the vault could not be unlocked or reset from recovery.</p>
+          {be.damagedCache && <p className="text-amber-600 dark:text-amber-400 font-bold">The cached local snapshot on this device could not be decrypted with the current credentials. Download a copy with the cached credentials if possible before signing out.</p>}
+          {hasCacheOk && (
+            <button onClick={openDownload} className="w-full py-2.5 rounded-xl bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-200 text-sm font-bold">Download local copy</button>
+          )}
+          {hasCacheDamaged && (
+            <button onClick={handleDeleteDamagedCache} className="w-full py-2 rounded-xl bg-rose-50 dark:bg-rose-900/20 text-rose-600 text-xs font-bold">Delete damaged local backup</button>
+          )}
+          <button onClick={signOut} className="w-full py-2.5 rounded-xl bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-200 text-sm font-bold">Sign out</button>
+        </div>
+      ));
+    }
+    if (be?.type === 'cache-damaged') {
+      return renderAuthFrame('Damaged local backup', (
+        <div className="space-y-3 text-xs text-slate-500 dark:text-slate-400">
+          <p>The local encrypted backup on this device is damaged. It will not be overwritten or deleted without your confirmation.</p>
+          <button onClick={handleDeleteDamagedCache} className="w-full py-2 rounded-xl bg-rose-50 dark:bg-rose-900/20 text-rose-600 text-xs font-bold">Delete damaged local backup</button>
+          <button onClick={handleRetryBoot} className="w-full py-2.5 rounded-xl bg-blue-600 text-white text-sm font-bold">Retry</button>
+          <button onClick={signOut} className="w-full py-2 rounded-xl bg-slate-100 dark:bg-slate-800 text-slate-500 text-xs font-bold">Sign out</button>
+        </div>
+      ));
+    }
+    if (be?.type === 'unlock-failed') {
+      return renderAuthFrame('Unlock failed', (
+        <div className="space-y-3 text-xs text-slate-500 dark:text-slate-400">
+          <p className="font-bold text-rose-500">{be.message || (be.credIsRecovery ? 'Wrong recovery code or damaged key data' : 'Wrong passphrase or damaged key data')}</p>
+          <button onClick={handleRetryBoot} className="w-full py-2.5 rounded-xl bg-blue-600 text-white text-sm font-bold">Retry</button>
+          {hasCacheOk && <button onClick={openDownload} className="w-full py-2 rounded-xl bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-200 text-xs font-bold">Download local copy</button>}
+          {bootState?.hasLegacyPortfolios ? (
+            <button onClick={handleRollbackToMigration} className="w-full py-2.5 rounded-xl bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-200 text-sm font-bold">Roll back encryption setup and migrate legacy data</button>
+          ) : (
+            <button onClick={handleResetVault} className="w-full py-2.5 rounded-xl bg-rose-600 text-white text-sm font-bold">Reset vault</button>
+          )}
+          <button onClick={signOut} className="w-full py-2 rounded-xl bg-slate-100 dark:bg-slate-800 text-slate-500 text-xs font-bold">Sign out</button>
+        </div>
+      ));
+    }
+    if (be?.type === 'error') {
+      return renderAuthFrame('Sync error', (
+        <div className="space-y-3 text-xs text-slate-500 dark:text-slate-400">
+          <p>{be.message || 'Could not reach sync service.'}</p>
+          <button onClick={handleRetryBoot} className="w-full py-2.5 rounded-xl bg-blue-600 text-white text-sm font-bold">Retry</button>
+          {hasCacheOk && <button onClick={openDownload} className="w-full py-2 rounded-xl bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-200 text-xs font-bold">Download local copy</button>}
+          <button onClick={signOut} className="w-full py-2 rounded-xl bg-slate-100 dark:bg-slate-800 text-slate-500 text-xs font-bold">Sign out</button>
+        </div>
+      ));
+    }
+    return renderAuthFrame('Unlock your vault', (
+      <div className="space-y-3">
+        {offlineMode && <p className="text-[11px] font-bold text-amber-600 dark:text-amber-400">Offline — unlocking from this device's encrypted cache.</p>}
+        {cacheDamagedNotice && (
+          <div className="text-[11px] bg-amber-50 dark:bg-amber-900/20 border border-amber-200 dark:border-amber-800 rounded-xl p-2.5 space-y-1.5 text-amber-700 dark:text-amber-400">
+            <p className="font-bold">The local encrypted backup on this device is damaged. It will not be overwritten or deleted without your confirmation.</p>
+            <button onClick={handleDeleteDamagedCache} className="w-full py-1.5 rounded-lg bg-rose-600 text-white font-bold text-xs">Delete damaged local backup</button>
+          </div>
+        )}
+        {uiNotice && (
+          <p className="text-[11px] font-bold text-amber-600 dark:text-amber-400">{uiNotice}</p>
+        )}
+        <div className="flex gap-2">
+          <button
+            type="button"
+            aria-pressed={unlockMode === 'passphrase'}
+            onClick={() => { setUnlockMode('passphrase'); setUnlockError(null); }}
+            className={`flex-1 py-1.5 rounded-lg text-xs font-bold ${unlockMode === 'passphrase' ? 'bg-blue-600 text-white' : 'bg-slate-100 dark:bg-slate-800 text-slate-500'}`}
+          >Passphrase</button>
+          <button
+            type="button"
+            aria-pressed={unlockMode === 'recovery'}
+            onClick={() => { setUnlockMode('recovery'); setUnlockError(null); }}
+            className={`flex-1 py-1.5 rounded-lg text-xs font-bold ${unlockMode === 'recovery' ? 'bg-blue-600 text-white' : 'bg-slate-100 dark:bg-slate-800 text-slate-500'}`}
+          >Recovery code</button>
+        </div>
+        {unlockMode === 'passphrase' ? (
+          <input
+            type="password"
+            autoComplete="current-password"
+            aria-label="Passphrase"
+            autoFocus
+            value={unlockPassphrase}
+            onChange={(e) => { setUnlockPassphrase(e.target.value); setUnlockError(null); }}
+            onKeyDown={(e) => { if (e.key === 'Enter' && unlockPassphrase && !unlockBusy) handleUnlockSubmit(); }}
+            placeholder="Passphrase"
+            className="w-full bg-slate-100 dark:bg-slate-800 rounded-xl px-3 py-2.5 text-sm outline-none focus:ring-2 focus:ring-blue-500"
+          />
+        ) : (
+          <>
+            <input
+              autoComplete="off"
+              autoCapitalize="none"
+              spellCheck={false}
+              aria-label="Recovery code"
+              autoFocus
+              value={unlockRecovery}
+              onChange={(e) => { setUnlockRecovery(e.target.value); setUnlockError(null); }}
+              onKeyDown={(e) => { if (e.key === 'Enter' && unlockRecovery && !unlockBusy) handleUnlockSubmit(); }}
+              placeholder="Recovery code"
+              className="w-full bg-slate-100 dark:bg-slate-800 rounded-xl px-3 py-2.5 text-sm font-mono outline-none focus:ring-2 focus:ring-blue-500"
+            />
+            <p className="text-[11px] text-slate-400">Recovery unlock is online-only. After unlocking you must set a new passphrase and regenerate the recovery code.</p>
+          </>
+        )}
+        {unlockError && <p role="alert" className="text-xs font-bold text-rose-500">{unlockError}</p>}
+        <button
+          disabled={unlockBusy || (unlockMode === 'passphrase' ? !unlockPassphrase : !unlockRecovery)}
+          onClick={handleUnlockSubmit}
+          className="w-full py-2.5 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-sm font-bold disabled:opacity-50 flex items-center justify-center gap-2"
+        >
+          {unlockBusy && <Loader2 className="w-4 h-4 animate-spin" />}
+          Unlock
+        </button>
+        <div className="flex flex-wrap gap-2 justify-center pt-1">
+          {hasCacheOk && (
+            <button
+              onClick={openDownload}
+              className="text-[11px] font-bold text-slate-500 hover:text-slate-700 underline"
+            >Download local copy</button>
+          )}
+          {hasCacheDamaged && (
+            <button onClick={handleDeleteDamagedCache} className="text-[11px] font-bold text-rose-500 hover:text-rose-700 underline">Delete damaged local backup</button>
+          )}
+          <button onClick={signOut} className="text-[11px] font-bold text-slate-500 hover:text-slate-700 underline">Sign out</button>
+        </div>
+      </div>
+    ));
+  };
+
+  const renderKeyChangeScreen = () => renderAuthFrame('Set a new passphrase', (
+    <div className="space-y-3">
+      <p className="text-xs text-slate-500 dark:text-slate-400">Your recovery code was used to unlock this vault. Set a new passphrase and regenerate the recovery code to continue. The new passphrase needs at least 12 characters (up to 1024); leading and trailing spaces count — it is not trimmed.</p>
+      {forceStep === 'passphrase' ? (
+        <>
+          <input type="password" autoComplete="new-password" aria-label="New passphrase" autoFocus disabled={forceBusy} value={forcePass} onChange={(e) => { setForcePass(e.target.value); setForceError(null); }} onKeyDown={(e) => { if (e.key === 'Enter' && !forceBusy) handleForceResetContinue(); }} placeholder="New passphrase (12+ characters)" className="w-full bg-slate-100 dark:bg-slate-800 rounded-xl px-3 py-2.5 text-sm outline-none focus:ring-2 focus:ring-blue-500 disabled:opacity-50" />
+          <input type="password" autoComplete="new-password" aria-label="Confirm new passphrase" disabled={forceBusy} value={forceConfirm} onChange={(e) => { setForceConfirm(e.target.value); setForceError(null); }} onKeyDown={(e) => { if (e.key === 'Enter' && !forceBusy) handleForceResetContinue(); }} placeholder="Confirm new passphrase" className="w-full bg-slate-100 dark:bg-slate-800 rounded-xl px-3 py-2.5 text-sm outline-none focus:ring-2 focus:ring-blue-500 disabled:opacity-50" />
+          <button disabled={forceBusy} onClick={handleForceResetContinue} className="w-full py-2.5 rounded-xl bg-blue-600 text-white text-sm font-bold disabled:opacity-50">Continue</button>
+        </>
+      ) : (
+        <>
+          <p className="text-xs font-bold text-slate-600 dark:text-slate-300">Save your new recovery code. It is shown only once.</p>
+          <code aria-label="New recovery code" className="block text-center text-base sm:text-lg leading-relaxed font-black tracking-widest bg-slate-100 dark:bg-slate-800 rounded-xl p-3 select-all break-all">
+            {forceRecoveryNew?.match(/.{1,4}/g)?.join(' ')}
+          </code>
+          <input autoComplete="off" autoCapitalize="none" spellCheck={false} aria-label="Re-enter new recovery code" autoFocus disabled={forceBusy} value={forceRecoveryInput} onChange={(e) => { setForceRecoveryInput(e.target.value); setForceError(null); }} onKeyDown={(e) => { if (e.key === 'Enter' && !forceBusy) handleForceResetSubmit(); }} placeholder="Re-enter new recovery code" className="w-full bg-slate-100 dark:bg-slate-800 rounded-xl px-3 py-2.5 text-sm font-mono outline-none focus:ring-2 focus:ring-blue-500 disabled:opacity-50" />
+          <button disabled={forceBusy} onClick={handleForceResetSubmit} className="w-full py-2.5 rounded-xl bg-blue-600 text-white text-sm font-bold disabled:opacity-50 flex items-center justify-center gap-2">
+            {forceBusy && <Loader2 className="w-4 h-4 animate-spin" />} {forceKeysWrittenRef.current ? 'Retry' : 'Save new passphrase and recovery code'}
+          </button>
+        </>
+      )}
+      {forceError && <p role="alert" className="text-xs font-bold text-rose-500">{forceError}</p>}
+      <button onClick={signOut} className="w-full py-2 rounded-xl bg-slate-100 dark:bg-slate-800 text-slate-500 text-xs font-bold">Sign out</button>
+    </div>
+  ));
+
+
+  if (authPhase === 'checking') {
+    // Neutral splash: no portfolio UI, no profile-, title-, or account-derived content.
+    return (
+      <div className={`min-h-screen bg-slate-50 dark:bg-slate-950 flex items-center justify-center${dark ? ' dark' : ''}`} role="status" aria-label="Checking your session">
+        <Loader2 className="w-6 h-6 animate-spin text-slate-400" aria-hidden="true" />
+        <span className="sr-only">Checking your session…</span>
+      </div>
+    );
+  }
+  if (authPhase === 'setup' || authPhase === 'migration') {
+    return renderAuthFrame(authPhase === 'setup' ? 'Set up end-to-end encryption' : 'Migrate to end-to-end encryption', (
+      renderSetupWizard(setupState || { kind: authPhase, loading: true })
+    ));
+  }
+  if (authPhase === 'incomplete-setup' || authPhase === 'vault-without-keys') {
+    const legacyExists = !!bootState?.hasLegacyPortfolios;
+    const cacheOk = cacheStatusRef.current === 'ok';
+    const cacheDamaged = cacheStatusRef.current === 'damaged';
+    const cachePending = !!cacheRef.current?.pending;
+    const openDownload = () => setCredModal({ mode: 'download', credType: 'passphrase', cred: '', error: null });
+    const openIncompleteRestorePrompt = () => {
+      const uid = userIdRef.current || userRef.current?.id;
+      const cacheRes = uid ? readVaultCache(uid) : { status: 'absent' };
+      if (cacheRes.status !== 'ok') {
+        setCacheStatusAndRef(cacheRes.status, null);
+        if (cacheRes.status === 'damaged') setCacheDamagedNotice(true);
+        else setUiNotice('No local encrypted backup is available.');
+        setIncompleteRestore(null);
+        return;
+      }
+      if (!validateVaultKeysRow(cacheRes.cache.keys, uid).ok) {
+        setCacheStatusAndRef('damaged', null);
+        setCacheDamagedNotice(true);
+        setIncompleteRestore(null);
+        return;
+      }
+      setIncompleteRestore({
+        mode: cacheRes.cache.pending ? 'pending' : 'clean',
+        credType: 'passphrase',
+        cred: '',
+        error: null,
+        busy: false,
+      });
+    };
+    return renderAuthFrame(authPhase === 'incomplete-setup' ? 'Incomplete vault setup' : 'Vault data without keys', (
+      <div className="space-y-3 text-xs text-slate-500 dark:text-slate-400">
+        <p>{authPhase === 'incomplete-setup'
+          ? 'Your vault keys exist but the encrypted vault data is missing. Restore it from the local encrypted copy on this device, delete the incomplete vault key and migrate or set up a new vault, or sign out.'
+          : 'Encrypted vault data exists but its keys are missing. You can delete the orphan encrypted vault and migrate legacy data if present, or set up a new vault, or sign out.'}</p>
+        {uiNotice && <p className="text-[11px] font-bold text-amber-600 dark:text-amber-400">{uiNotice}</p>}
+        {cacheDamaged && (
+          <div className="bg-amber-50 dark:bg-amber-900/20 border border-amber-200 dark:border-amber-800 rounded-xl p-2.5 space-y-1.5 text-amber-700 dark:text-amber-400">
+            <p className="font-bold">The local encrypted backup on this device is damaged. It will not be overwritten or deleted without your confirmation.</p>
+            {incompleteRestore?.damagedCopy && incompleteRestore.error && <p role="alert" className="text-[11px] font-bold text-rose-600 dark:text-rose-400">{incompleteRestore.error}</p>}
+            {incompleteRestore?.damagedCopy && (
+              <button onClick={openDownload} className="w-full py-1.5 rounded-lg bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-200 font-bold text-xs">Download local copy</button>
+            )}
+            <button onClick={handleDeleteDamagedCache} className="w-full py-1.5 rounded-lg bg-rose-600 text-white font-bold text-xs">Delete damaged local backup</button>
+          </div>
+        )}
+        {authPhase === 'incomplete-setup' && cacheOk && !incompleteRestore && (
+          <button onClick={openIncompleteRestorePrompt} className="w-full py-2.5 rounded-xl bg-blue-600 text-white text-sm font-bold">{cachePending ? 'Restore local pending vault' : 'Restore local copy'}</button>
+        )}
+        {authPhase === 'incomplete-setup' && cacheOk && incompleteRestore && incompleteRestore.overLimit && (
+          <div className="rounded-2xl border border-rose-200 dark:border-rose-800 bg-rose-50 dark:bg-rose-950 p-3 space-y-2">
+            <p className="text-xs font-black text-rose-700 dark:text-rose-300">Vault too large</p>
+            <p className="text-[11px] text-rose-700 dark:text-rose-300">
+              {incompleteRestore.overLimit.stage === 'plaintext'
+                ? 'This vault is too large to encrypt (over 5,000,000 bytes of plaintext). Your cached copy has not been changed. Download a backup and reduce the vault size to save.'
+                : 'The encrypted vault is too large to save to the cloud (over 400,000 characters). Your cached copy has not been changed. Reduce the vault size to save.'}
+            </p>
+            <button onClick={() => exportVaultBackup(incompleteRestore.overLimit.vault)} className="w-full py-2.5 rounded-xl bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-200 text-xs font-bold">Download backup</button>
+            <button onClick={handleOpenIncompleteOverLimit} className="w-full py-2.5 rounded-xl bg-blue-600 text-white text-sm font-bold">Open local vault to reduce size</button>
+            <button onClick={() => setIncompleteRestore(null)} className="w-full py-2 rounded-xl bg-slate-100 dark:bg-slate-800 text-slate-500 text-xs font-bold">Cancel</button>
+          </div>
+        )}
+        {authPhase === 'incomplete-setup' && cacheOk && incompleteRestore && !incompleteRestore.overLimit && (
+          <div className="rounded-2xl border border-blue-200 dark:border-blue-800 bg-blue-50 dark:bg-blue-950 p-3 space-y-2">
+            <p className="text-xs font-black">{incompleteRestore.mode === 'pending' ? 'Restore local pending vault' : 'Restore local copy'}</p>
+            <p className="text-[11px] text-slate-500 dark:text-slate-400">Enter the passphrase or recovery code for this cached copy. A fresh encrypted snapshot will be created and uploaded.</p>
+            <div className="flex gap-2">
+              <button
+                type="button"
+                aria-pressed={(incompleteRestore.credType || 'passphrase') === 'passphrase'}
+                onClick={() => setIncompleteRestore((m) => m ? { ...m, credType: 'passphrase', cred: '', error: null, wrapMismatch: false, damagedCopy: false } : m)}
+                className={`flex-1 py-1.5 rounded-lg text-xs font-bold ${(incompleteRestore.credType || 'passphrase') === 'passphrase' ? 'bg-blue-600 text-white' : 'bg-slate-100 dark:bg-slate-800 text-slate-500'}`}
+              >Passphrase</button>
+              <button
+                type="button"
+                aria-pressed={incompleteRestore.credType === 'recovery'}
+                onClick={() => setIncompleteRestore((m) => m ? { ...m, credType: 'recovery', cred: '', error: null, wrapMismatch: false, damagedCopy: false } : m)}
+                className={`flex-1 py-1.5 rounded-lg text-xs font-bold ${incompleteRestore.credType === 'recovery' ? 'bg-blue-600 text-white' : 'bg-slate-100 dark:bg-slate-800 text-slate-500'}`}
+              >Recovery code</button>
+            </div>
+            {(incompleteRestore.credType || 'passphrase') === 'passphrase' ? (
+              <input
+                type="password"
+                autoComplete="current-password"
+                aria-label="Passphrase for cached vault"
+                autoFocus
+                disabled={incompleteRestore.busy}
+                value={incompleteRestore.cred || ''}
+                onChange={(e) => setIncompleteRestore((m) => m ? { ...m, cred: e.target.value, error: null, wrapMismatch: false, damagedCopy: false } : m)}
+                onKeyDown={(e) => { if (e.key === 'Enter' && (incompleteRestore.cred || '').trim() && !incompleteRestore.busy) handleIncompleteRestoreSubmit(); }}
+                placeholder="Passphrase"
+                className="w-full bg-slate-100 dark:bg-slate-800 rounded-xl px-3 py-2.5 text-sm outline-none focus:ring-2 focus:ring-blue-500 disabled:opacity-50"
+              />
+            ) : (
+              <input
+                autoComplete="off"
+                autoCapitalize="none"
+                spellCheck={false}
+                aria-label="Recovery code for cached vault"
+                autoFocus
+                disabled={incompleteRestore.busy}
+                value={incompleteRestore.cred || ''}
+                onChange={(e) => setIncompleteRestore((m) => m ? { ...m, cred: e.target.value, error: null, wrapMismatch: false, damagedCopy: false } : m)}
+                onKeyDown={(e) => { if (e.key === 'Enter' && (incompleteRestore.cred || '').trim() && !incompleteRestore.busy) handleIncompleteRestoreSubmit(); }}
+                placeholder="Recovery code"
+                className="w-full bg-slate-100 dark:bg-slate-800 rounded-xl px-3 py-2.5 text-sm font-mono outline-none focus:ring-2 focus:ring-blue-500 disabled:opacity-50"
+              />
+            )}
+            {incompleteRestore.error && <p role="alert" className="text-xs font-bold text-rose-500">{incompleteRestore.error}</p>}
+            {incompleteRestore.wrapMismatch && cacheOk && (
+              <button onClick={openDownload} className="w-full py-2 rounded-xl bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-200 text-xs font-bold">Download local copy</button>
+            )}
+            <button
+              disabled={incompleteRestore.busy || !(incompleteRestore.cred || '').trim()}
+              onClick={handleIncompleteRestoreSubmit}
+              className="w-full py-2.5 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-sm font-bold disabled:opacity-50 flex items-center justify-center gap-2"
+            >
+              {incompleteRestore.busy && <Loader2 className="w-4 h-4 animate-spin" />}
+              Restore
+            </button>
+            <button onClick={() => setIncompleteRestore(null)} disabled={incompleteRestore.busy} className="w-full py-2 rounded-xl bg-slate-100 dark:bg-slate-800 text-slate-500 text-xs font-bold disabled:opacity-40">Cancel</button>
+          </div>
+        )}
+        {cacheOk && (
+          <button onClick={openDownload} className="w-full py-2.5 rounded-xl bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-200 text-sm font-bold">Download local copy</button>
+        )}
+        {!cacheOk && cacheDamaged && (
+          <p className="text-[11px] text-amber-600 dark:text-amber-400">Delete the damaged local backup to continue and overwrite it.</p>
+        )}
+        <button
+          disabled={cacheDamaged}
+          onClick={async () => {
+            if (!legacyExists) { await handleDeleteOrphanVault(); return; }
+            if (!window.confirm(authPhase === 'incomplete-setup'
+              ? 'Migrate legacy data? This deletes the incomplete vault key row and opens migration.'
+              : 'Migrate legacy data? This deletes the orphan encrypted vault row and opens migration.')) return;
+            await handleResetVault();
+          }}
+          className="w-full py-2.5 rounded-xl bg-blue-600 text-white text-sm font-bold disabled:opacity-40"
+        >
+          {legacyExists
+            ? (authPhase === 'incomplete-setup' ? 'Migrate legacy data (removes incomplete vault key)' : 'Migrate legacy data (deletes orphan encrypted vault)')
+            : (authPhase === 'incomplete-setup' ? 'Set up a new vault' : 'Delete orphan vault data and set up new vault')}
+        </button>
+        <button onClick={signOut} className="w-full py-2 text-xs font-bold text-slate-400 hover:text-slate-600">Sign out</button>
+      </div>
+    ));
+  }
+  if (authPhase === 'unlock' || authPhase === 'unlocking') {
+    if (forceResetPending) return renderKeyChangeScreen();
+    return renderUnlockScreen();
+  }
+  if (authPhase === 'guest' && guestDamaged) {
+    return renderAuthFrame('Guest data on this browser is unreadable', (
+      <div className="space-y-3 text-xs text-slate-500 dark:text-slate-400">
+        <p>The unencrypted guest portfolio stored in this browser could not be read. Your raw local data has been left untouched and nothing will be overwritten until you explicitly discard it.</p>
+        <p className="font-bold text-amber-600 dark:text-amber-400">Download a copy of the raw data before discarding it.</p>
+        <button
+          onClick={() => {
+            let raw = guestRawRef.current;
+            if (raw === null || raw === undefined) { try { raw = localStorage.getItem(LS_KEY); } catch { raw = null; } }
+            raw = raw ?? '';
+            const blob = new Blob([raw], { type: 'text/plain;charset=utf-8' });
+            const url = URL.createObjectURL(blob);
+            const a = document.createElement('a');
+            a.href = url; a.download = 'investo-guest-raw.txt';
+            document.body.appendChild(a); a.click(); a.remove();
+            setTimeout(() => URL.revokeObjectURL(url), 1000);
+          }}
+          className="w-full py-2.5 rounded-xl bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-200 text-sm font-bold"
+        >Download local copy</button>
+        <button onClick={handleGuestDiscardDamaged} className="w-full py-2.5 rounded-xl bg-rose-600 text-white text-sm font-bold">Discard local data and start empty</button>
+      </div>
+    ));
+  }
   return (
     <div className={`min-h-screen bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100 font-sans p-4 md:p-8${dark ? ' dark' : ''}`}>
       <div className="max-w-7xl mx-auto space-y-4">
+
+        {blockingOverlay?.type === 'terminal' && (
+          <div role="alert" aria-label="Sync paused" className="rounded-2xl border border-rose-300 dark:border-rose-800 bg-rose-50 dark:bg-rose-950 p-3 sm:p-4 space-y-2 text-rose-800 dark:text-rose-200 shadow">
+            <div className="flex items-start gap-2">
+              <AlertCircle className="w-4 h-4 flex-shrink-0 mt-0.5" />
+              <div className="flex-1 min-w-0">
+                <p className="text-xs font-black">Sync paused</p>
+                <p className="text-[11px] break-words">{blockingOverlay.error || 'Automatic sync stopped. Retry manually or sign out.'}</p>
+              </div>
+            </div>
+            <div className="flex flex-wrap gap-2">
+              <button onClick={handleTerminalRetry} className="px-3 py-1.5 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-xs font-bold">Retry</button>
+              <button onClick={() => { if (vaultRef.current) exportVaultBackup(vaultRef.current); }} className="px-3 py-1.5 rounded-xl bg-slate-100 dark:bg-slate-700 text-slate-700 dark:text-slate-200 text-xs font-bold">Download backup</button>
+              <button onClick={signOut} disabled={isSigningOut} className="px-3 py-1.5 rounded-xl bg-slate-100 dark:bg-slate-700 text-slate-500 dark:text-slate-300 text-xs font-bold disabled:opacity-40">Sign out</button>
+            </div>
+          </div>
+        )}
 
         {/* Menu */}
         <div className="sticky top-0 z-30 bg-slate-50/95 dark:bg-slate-950/95 backdrop-blur-sm -mx-4 md:-mx-8 px-4 md:px-8 py-3">
@@ -2475,13 +8022,13 @@ Record your wealth. Stocks use real market data from Yahoo Finance.
                       </div>
                       <div className="flex bg-slate-200 dark:bg-slate-600 rounded-lg p-0.5">
                         <button
-                          onClick={() => { const next = 'USD'; setDisplayCurrency(next); _displayCurrency = next; localStorage.setItem('investo-currency', next); if (supabase && user) updateProfile(supabase, user.id, { display_currency: next }); }}
+                          onClick={() => toggleCurrency('USD')}
                           className={`px-2.5 py-1 rounded-md text-xs font-bold transition-all ${displayCurrency === 'USD' ? 'bg-white dark:bg-slate-800 text-slate-800 dark:text-slate-100 shadow-sm' : 'text-slate-400 hover:text-slate-600 dark:hover:text-slate-300'}`}
                         >
                           $ USD
                         </button>
                         <button
-                          onClick={() => { const next = 'EUR'; setDisplayCurrency(next); _displayCurrency = next; localStorage.setItem('investo-currency', next); if (supabase && user) updateProfile(supabase, user.id, { display_currency: next }); }}
+                          onClick={() => toggleCurrency('EUR')}
                           className={`px-2.5 py-1 rounded-md text-xs font-bold transition-all ${displayCurrency === 'EUR' ? 'bg-white dark:bg-slate-800 text-slate-800 dark:text-slate-100 shadow-sm' : 'text-slate-400 hover:text-slate-600 dark:hover:text-slate-300'}`}
                         >
                           € EUR
@@ -2499,99 +8046,32 @@ Record your wealth. Stocks use real market data from Yahoo Finance.
                       </div>
                     </button>
                   </div>
-                  {user && (
+                  {user && authPhase === 'unlocked' && (
                   <div className="space-y-2 pt-2 border-t border-slate-100 dark:border-slate-700">
                     <button
-                      onClick={async () => {
-                        setApiKeysOpen((v) => !v);
-                        if (!apiKeysOpen && user) {
-                          try { setApiKeys(await listApiKeys(supabase, user.id)); } catch (e) { console.error(e); }
-                        }
-                      }}
+                      onClick={() => { setSecurityOpen(true); setSettingsError(null); setSettingsMsg(null); setAboutOpen(false); }}
                       className="w-full flex items-center gap-3 px-3 py-2.5 rounded-xl bg-slate-50 dark:bg-slate-700 hover:bg-slate-100 dark:hover:bg-slate-600 transition-colors"
                     >
-                      <Key className="w-4 h-4 text-slate-600 dark:text-slate-300" />
-                      <div className="flex-1">
-                        <p className="text-xs font-bold text-slate-700 dark:text-slate-200 text-left">API Keys</p>
-                        <p className="text-[10px] text-slate-400 text-left">Programmatic access</p>
+                      <ShieldCheck className="w-4 h-4 text-slate-600 dark:text-slate-300" />
+                      <div>
+                        <p className="text-xs font-bold text-slate-700 dark:text-slate-200 text-left">Security</p>
+                        <p className="text-[10px] text-slate-400 text-left">Passphrase, recovery key & backup</p>
                       </div>
-                      <ChevronDown className={`w-3.5 h-3.5 text-slate-400 transition-transform ${apiKeysOpen ? 'rotate-180' : ''}`} />
                     </button>
-                    {apiKeysOpen && (
-                      <div className="space-y-2 pl-2">
-                        {revealedKey && (
-                          <div className="bg-amber-50 dark:bg-amber-900/20 border border-amber-200 dark:border-amber-800 rounded-lg p-2.5 space-y-1.5">
-                            <p className="text-[10px] font-bold text-amber-700 dark:text-amber-400">Copy this key — it won't be shown again!</p>
-                            <div className="flex gap-1">
-                              <code className="flex-1 text-[10px] bg-white dark:bg-slate-800 rounded px-2 py-1.5 font-mono text-slate-700 dark:text-slate-300 break-all select-all">{revealedKey}</code>
-                              <button
-                                onClick={() => { navigator.clipboard.writeText(revealedKey); setKeyCopied(true); setTimeout(() => setKeyCopied(false), 2000); }}
-                                className="p-1.5 rounded-lg bg-white dark:bg-slate-800 hover:bg-slate-100 dark:hover:bg-slate-700 text-slate-500 transition-colors flex-shrink-0"
-                                title="Copy"
-                              >
-                                {keyCopied ? <Check className="w-3 h-3 text-emerald-500" /> : <Copy className="w-3 h-3" />}
-                              </button>
-                            </div>
-                          </div>
-                        )}
-                        {apiKeys.map((k) => (
-                          <div key={k.id} className="flex items-center gap-2 px-2 py-1.5 rounded-lg bg-slate-50 dark:bg-slate-700/50 group">
-                            <div className="flex-1 min-w-0">
-                              <p className="text-[10px] font-bold text-slate-600 dark:text-slate-300 truncate">{k.name}</p>
-                              <p className="text-[9px] text-slate-400 flex items-center gap-1">
-                                <Clock className="w-2.5 h-2.5" />
-                                {k.last_used_at ? `Used ${new Date(k.last_used_at).toLocaleDateString()}` : 'Never used'}
-                              </p>
-                            </div>
-                            <button
-                              onClick={() => { deleteApiKey(supabase, k.id); setApiKeys((prev) => prev.filter((x) => x.id !== k.id)); }}
-                              className="p-1 rounded-lg text-slate-300 dark:text-slate-600 hover:text-rose-500 hover:bg-rose-50 dark:hover:bg-rose-900/20 opacity-0 group-hover:opacity-100 transition-all"
-                              title="Delete key"
-                            >
-                              <Trash2 className="w-3 h-3" />
-                            </button>
-                          </div>
-                        ))}
-                        <form
-                          className="flex gap-1"
-                          onSubmit={async (e) => {
-                            e.preventDefault();
-                            if (!user) return;
-                            const name = newKeyName.trim() || 'Untitled';
-                            // Generate random key
-                            const bytes = new Uint8Array(32);
-                            crypto.getRandomValues(bytes);
-                            const raw = 'inv_' + Array.from(bytes).map((b) => b.toString(16).padStart(2, '0')).join('');
-                            // Hash with SubtleCrypto
-                            const hashBuf = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(raw));
-                            const hash = Array.from(new Uint8Array(hashBuf)).map((b) => b.toString(16).padStart(2, '0')).join('');
-                            try {
-                              const created = await createApiKey(supabase, user.id, name, hash);
-                              setApiKeys((prev) => [...prev, created]);
-                              setRevealedKey(raw);
-                              setNewKeyName('');
-                            } catch (err) { console.error('Failed to create API key:', err); }
-                          }}
-                        >
-                          <input
-                            value={newKeyName}
-                            onChange={(e) => setNewKeyName(e.target.value)}
-                            placeholder="Key name…"
-                            className="flex-1 bg-slate-100 dark:bg-slate-700 rounded-lg px-2 py-1.5 text-[10px] font-bold text-slate-700 dark:text-slate-200 placeholder:text-slate-400 outline-none focus:ring-2 focus:ring-blue-500"
-                          />
-                          <button
-                            type="submit"
-                            className="p-1.5 rounded-lg bg-blue-500 text-white hover:bg-blue-600 transition-colors text-[10px] font-bold px-2"
-                            title="Generate new API key"
-                          >
-                            Generate
-                          </button>
-                        </form>
-                      </div>
-                    )}
                   </div>
                   )}
                   <div className="space-y-2 pt-2 border-t border-slate-100 dark:border-slate-700">
+                    <button
+                      onClick={() => { setAboutOpen(false); generateAIInsights(); }}
+                      disabled={stats.length === 0}
+                      className="w-full flex items-center gap-3 px-3 py-2.5 rounded-xl bg-slate-50 dark:bg-slate-700 hover:bg-slate-100 dark:hover:bg-slate-600 transition-colors disabled:opacity-40"
+                    >
+                      <Sparkles className="w-4 h-4 text-violet-500" />
+                      <div>
+                        <p className="text-xs font-bold text-slate-700 dark:text-slate-200 text-left">AI Insights</p>
+                        <p className="text-[10px] text-slate-400 text-left">Analyze your portfolio with AI</p>
+                      </div>
+                    </button>
                     <button
                       onClick={() => { setImportText(''); setModalMode('import'); setAboutOpen(false); }}
                       className="w-full flex items-center gap-3 px-3 py-2.5 rounded-xl bg-slate-50 dark:bg-slate-700 hover:bg-slate-100 dark:hover:bg-slate-600 transition-colors"
@@ -2803,7 +8283,7 @@ Record your wealth. Stocks use real market data from Yahoo Finance.
                           <span className="uppercase text-[10px] font-black w-8">{tx.type}</span>
                           <span className="flex-1 text-slate-700 dark:text-slate-300">{formatCurrency(convertTxAmount(tx))}{tx.shares != null ? <span className="text-slate-400 ml-1">{Math.round(tx.shares * 10000) / 10000} sh</span> : ''}{tx.priceAtEntry ? <span className="text-slate-400 ml-1">@{getCurrencySymbol(assetCurrencies[tx.ticker] || displayCurrency)}{Math.round(tx.priceAtEntry * 100) / 100}</span> : tx.price ? <span className="text-slate-400 ml-1">@{getCurrencySymbol(assetCurrencies[tx.ticker] || displayCurrency)}{tx.price}</span> : ''}</span>
                           <span className="text-slate-400 text-[10px]">{formatShortDate(tx.date)}</span>
-                          <button onClick={(e) => { e.stopPropagation(); removeTx(tx.id); }} className="text-slate-300 dark:text-slate-600 hover:text-rose-400 p-0.5 transition-colors">
+                          <button onClick={(e) => { e.stopPropagation(); removeTx(tx); }} className="text-slate-300 dark:text-slate-600 hover:text-rose-400 p-0.5 transition-colors">
                             <Trash2 className="w-3 h-3" />
                           </button>
                         </div>
@@ -2837,7 +8317,7 @@ Record your wealth. Stocks use real market data from Yahoo Finance.
                         <span className="uppercase text-[10px] font-black w-14">{tx.type === 'deposit' ? 'deposit' : 'withdraw'}</span>
                         <span className="flex-1 text-slate-700 dark:text-slate-300">{formatCurrency(convertTxAmount(tx))}</span>
                         <span className="text-slate-400 text-[10px]">{formatShortDate(tx.date)}</span>
-                        <button onClick={(e) => { e.stopPropagation(); removeTx(tx.id); }} className="text-slate-300 dark:text-slate-600 hover:text-rose-400 p-0.5 transition-colors">
+                        <button onClick={(e) => { e.stopPropagation(); removeTx(tx); }} className="text-slate-300 dark:text-slate-600 hover:text-rose-400 p-0.5 transition-colors">
                           <Trash2 className="w-3 h-3" />
                         </button>
                       </div>
@@ -3716,6 +9196,9 @@ labelFormatter={(l) => new Date(l).toLocaleDateString('en-US', { year: 'numeric'
                   : <ShieldCheck className="w-4 h-4" />}
               </button>
             </div>
+            <p className="text-[10px] leading-relaxed text-slate-400 dark:text-slate-500">
+              Sends your prompt, current date, and each selected holding's ticker, name, and current value in that holding's native currency (hidden holdings are sent with value 0; the bank balance is sent as `_CASH`) to OpenAI.
+            </p>
             </div>
             {quickAddPreview && (
               <div className={`flex flex-wrap items-center gap-2 px-3 py-2 rounded-xl border text-xs font-bold ${
@@ -3840,7 +9323,7 @@ labelFormatter={(l) => new Date(l).toLocaleDateString('en-US', { year: 'numeric'
                     {['amount', 'shares'].map((mode) => (
                       <button key={mode} onClick={() => {
                         setModalInputMode(mode);
-                        if (mode === 'shares') { setModalAmount(0); setModalPrice(null); }
+                        if (mode === 'shares') { setModalAmount(0); if (!priceTouched) setModalPrice(null); }
                       }}
                         className={`flex-1 text-[10px] font-bold uppercase tracking-widest px-3 py-1.5 rounded-xl transition-all ${modalInputMode === mode ? 'bg-emerald-600 text-white' : 'text-slate-400 hover:text-slate-600 dark:hover:text-slate-200'}`}>
                         {mode === 'amount' ? 'Amount' : 'Shares'}
@@ -3882,9 +9365,8 @@ labelFormatter={(l) => new Date(l).toLocaleDateString('en-US', { year: 'numeric'
                     <input type="date" value={modalDate} onChange={(e) => setModalDate(e.target.value)}
                       className="w-full bg-slate-100 dark:bg-slate-700 border-none rounded-xl py-2.5 px-3 text-xs font-bold text-slate-600 dark:text-slate-300 focus:ring-2 focus:ring-emerald-500 outline-none" />
                   </div>
-                  {modalInputMode === 'amount' ? (
-                    <IntradayPricePicker ticker={stagedAsset.symbol} date={modalDate} price={modalPrice} onPriceChange={setModalPrice} accentColor="emerald" />
-                  ) : Number(modalShares) > 0 && modalAmount > 0 && (
+                  <IntradayPricePicker ticker={stagedAsset.symbol} date={modalDate} price={modalPrice} onPriceChange={handleModalPriceChange} accentColor="emerald" />
+                  {modalInputMode === 'shares' && Number(modalShares) > 0 && modalAmount > 0 && (
                     <div className="p-3 rounded-xl bg-emerald-50 dark:bg-emerald-950 border border-emerald-100 dark:border-emerald-900">
                       <div className="flex justify-between items-center">
                         <span className="text-[10px] font-bold text-slate-400 uppercase tracking-widest">Total</span>
@@ -3893,10 +9375,11 @@ labelFormatter={(l) => new Date(l).toLocaleDateString('en-US', { year: 'numeric'
                     </div>
                   )}
                 </div>
+                {editError && <p className="text-xs font-bold text-rose-500">{editError}</p>}
                 <div className="flex gap-3 pt-2">
                   <button onClick={() => setStagedAsset(null)} className="flex-1 py-3 rounded-2xl font-bold text-slate-500 bg-slate-100 dark:bg-slate-700 hover:bg-slate-200 dark:hover:bg-slate-600 transition-all">Back</button>
-                  <button onClick={() => { addBuy(stagedAsset.symbol, stagedAsset.name); closeModal(); }}
-                    disabled={modalInputMode === 'shares' ? (!modalShares || Number(modalShares) <= 0 || modalAmount <= 0) : modalAmount <= 0}
+                  <button onClick={() => { if (addBuy(stagedAsset.symbol, stagedAsset.name)) closeModal(); }}
+                    disabled={modalInputMode === 'shares' ? !sharesModeInputValid(modalShares, modalPrice) : modalAmount <= 0}
                     className="flex-1 py-3 rounded-2xl font-bold text-white bg-emerald-600 hover:bg-emerald-700 disabled:opacity-40 shadow-lg transition-all active:scale-95">
                     Record
                   </button>
@@ -4057,9 +9540,8 @@ labelFormatter={(l) => new Date(l).toLocaleDateString('en-US', { year: 'numeric'
                       })()}
                       className="w-full bg-slate-100 dark:bg-slate-700 border-none rounded-xl py-2.5 px-3 text-xs font-bold text-slate-600 dark:text-slate-300 focus:ring-2 focus:ring-rose-500 outline-none" />
                   </div>
-                  {modalInputMode === 'amount' ? (
-                    <IntradayPricePicker ticker={sellTicker} date={modalDate} price={modalPrice} onPriceChange={setModalPrice} accentColor="rose" />
-                  ) : Number(modalShares) > 0 && modalAmount > 0 && (
+                  <IntradayPricePicker ticker={sellTicker} date={modalDate} price={modalPrice} onPriceChange={handleModalPriceChange} accentColor="rose" />
+                  {modalInputMode === 'shares' && Number(modalShares) > 0 && modalAmount > 0 && (
                     <div className="p-3 rounded-xl bg-rose-50 dark:bg-rose-950 border border-rose-100 dark:border-rose-900">
                       <div className="flex justify-between items-center">
                         <span className="text-[10px] font-bold text-slate-400 uppercase tracking-widest">Total</span>
@@ -4068,11 +9550,12 @@ labelFormatter={(l) => new Date(l).toLocaleDateString('en-US', { year: 'numeric'
                     </div>
                   )}
                 </div>
+                {editError && <p className="text-xs font-bold text-rose-500">{editError}</p>}
                 <div className="flex gap-3 pt-2">
                   <button onClick={() => setSellTicker(null)} className="flex-1 py-3 rounded-2xl font-bold text-slate-500 bg-slate-100 dark:bg-slate-700 hover:bg-slate-200 dark:hover:bg-slate-600 transition-all">Back</button>
-                  <button onClick={() => { addSell(sellTicker); closeModal(); }}
+                  <button onClick={() => { if (addSell(sellTicker)) closeModal(); }}
                     disabled={modalInputMode === 'shares'
-                      ? (!modalShares || Number(modalShares) <= 0 || modalAmount <= 0 || Number(modalShares) > availableShares)
+                      ? (!sharesModeInputValid(modalShares, modalPrice) || Number(modalShares) > availableShares)
                       : (modalAmount <= 0 || modalAmount > availableBalance)}
                     className="flex-1 py-3 rounded-2xl font-bold text-white bg-rose-600 hover:bg-rose-700 disabled:opacity-40 shadow-lg transition-all active:scale-95">
                     Record
@@ -4208,7 +9691,7 @@ labelFormatter={(l) => new Date(l).toLocaleDateString('en-US', { year: 'numeric'
                     <button key={mode} onClick={() => {
                       setModalInputMode(mode);
                       // Keep the pre-computed shares for the edited transaction (set in openEditModal).
-                      if (mode === 'shares' && !modalShares) { setModalAmount(0); setModalPrice(null); }
+                      if (mode === 'shares' && !modalShares && !priceTouched) { setModalAmount(0); setModalPrice(null); }
                     }}
                       className={`flex-1 text-[10px] font-bold uppercase tracking-widest px-3 py-1.5 rounded-xl transition-all ${modalInputMode === mode ? 'bg-blue-600 text-white' : 'text-slate-400 hover:text-slate-600 dark:hover:text-slate-200'}`}>
                       {mode === 'amount' ? 'Amount' : 'Shares'}
@@ -4257,9 +9740,8 @@ labelFormatter={(l) => new Date(l).toLocaleDateString('en-US', { year: 'numeric'
                 <input type="date" value={modalDate} onChange={(e) => setModalDate(e.target.value)}
                   className="w-full bg-slate-100 dark:bg-slate-700 border-none rounded-xl py-2.5 px-3 text-xs font-bold text-slate-600 dark:text-slate-300 focus:ring-2 focus:ring-blue-500 outline-none" />
               </div>
-              {modalInputMode === 'amount' || editingTx.ticker === CASH_TICKER ? (
-                <IntradayPricePicker ticker={editingTx.ticker} date={modalDate} price={modalPrice} onPriceChange={setModalPrice} accentColor="blue" />
-              ) : Number(modalShares) > 0 && modalAmount > 0 && (
+              <IntradayPricePicker ticker={editingTx.ticker} date={modalDate} price={modalPrice} onPriceChange={handleModalPriceChange} accentColor="blue" />
+              {modalInputMode === 'shares' && editingTx.ticker !== CASH_TICKER && Number(modalShares) > 0 && modalAmount > 0 && (
                 <div className="p-3 rounded-xl bg-blue-50 dark:bg-blue-950 border border-blue-100 dark:border-blue-900">
                   <div className="flex justify-between items-center">
                     <span className="text-[10px] font-bold text-slate-400 uppercase tracking-widest">Total</span>
@@ -4268,9 +9750,10 @@ labelFormatter={(l) => new Date(l).toLocaleDateString('en-US', { year: 'numeric'
                 </div>
               )}
             </div>
+            {editError && <p className="text-xs font-bold text-rose-500">{editError}</p>}
             <div className="flex gap-3 pt-2">
               <button onClick={closeModal} className="flex-1 py-3 rounded-2xl font-bold text-slate-500 bg-slate-100 dark:bg-slate-700 hover:bg-slate-200 dark:hover:bg-slate-600 transition-all">Cancel</button>
-              <button onClick={() => saveEdit()} disabled={modalInputMode === 'shares' ? (!modalShares || Number(modalShares) <= 0 || modalAmount <= 0) : (!modalAmount || modalAmount <= 0)}
+              <button onClick={() => saveEdit()} disabled={modalInputMode === 'shares' && editingTx.ticker !== CASH_TICKER ? !sharesModeInputValid(modalShares, modalPrice) : (!modalAmount || modalAmount <= 0)}
                 className="flex-1 py-3 rounded-2xl font-bold text-white bg-blue-600 hover:bg-blue-700 disabled:opacity-40 shadow-lg transition-all active:scale-95">
                 Save
               </button>
@@ -4308,7 +9791,7 @@ labelFormatter={(l) => new Date(l).toLocaleDateString('en-US', { year: 'numeric'
                 <Upload className="w-5 h-5 text-slate-400" />
                 <span className="text-sm font-bold text-slate-500 dark:text-slate-400">Drop or choose a file</span>
                 <span className="text-[10px] text-slate-400">
-                  CSV / TSV · {user ? 'PDF · PNG · JPG' : <span className="text-amber-500">Sign in for PDF & image support</span>}
+                  CSV / TSV · PDF · PNG · JPG
                 </span>
                 <input
                   type="file"
@@ -4317,6 +9800,9 @@ labelFormatter={(l) => new Date(l).toLocaleDateString('en-US', { year: 'numeric'
                   className="hidden"
                 />
               </label>
+              <p className="text-[10px] leading-relaxed text-slate-400 dark:text-slate-500">
+                Sends the uploaded statement file to OpenAI. PDF and image files are sent as base64 (images also include their file type as mimeType); pasted CSV text stays on this device.
+              </p>
 
               {/* AI loading */}
               {importAiStatus === 'loading' && (
@@ -4453,6 +9939,9 @@ labelFormatter={(l) => new Date(l).toLocaleDateString('en-US', { year: 'numeric'
               </button>
             </div>
 
+            <p className="text-[10px] leading-relaxed text-slate-400 dark:text-slate-500">
+              Sends each visible asset's name, ticker, value, return and drawdown, plus net worth, stock totals, and bank balance/deposits/withdrawals to OpenAI. Hidden assets are excluded.
+            </p>
             <div className="p-4 rounded-2xl bg-gradient-to-br from-blue-50 to-purple-50 dark:from-blue-950 dark:to-purple-950 border border-blue-100 dark:border-blue-900">
               {isGeneratingInsights ? (
                 <div className="flex flex-col items-center justify-center py-8 gap-3">
@@ -4486,10 +9975,13 @@ labelFormatter={(l) => new Date(l).toLocaleDateString('en-US', { year: 'numeric'
               <h3 className="text-xs font-bold uppercase tracking-widest text-blue-600 flex items-center gap-2">
                 <Camera className="w-4 h-4" /> Share Your Portfolio
               </h3>
-              <button onClick={() => { setShareOpen(false); setShareStatus(null); setShareResult(null); }} className="text-slate-400 hover:text-slate-600 dark:hover:text-slate-300 p-1">
+              <button onClick={() => { setShareOpen(false); setShareStatus(null); setShareResult(null); }} aria-label="Close share dialog" className="text-slate-400 hover:text-slate-600 dark:hover:text-slate-300 p-1">
                 <X className="w-5 h-5" />
               </button>
             </div>
+            <p className="text-[10px] leading-relaxed text-slate-400 dark:text-slate-500">
+              Sharing uploads a screenshot of the selected view as a public image. Anyone with the link can view it.
+            </p>
             {shareResult ? (
               <div className="space-y-3">
                 {shareResult.url && (
@@ -4572,7 +10064,7 @@ labelFormatter={(l) => new Date(l).toLocaleDateString('en-US', { year: 'numeric'
                         let publicUrl = null;
                         // Upload to Supabase Storage for shareable link
                         if (supabase) {
-                          const fileName = `${Date.now()}-${Math.random().toString(36).slice(2, 8)}.png`;
+                          const fileName = user ? `${user.id}/${crypto.randomUUID()}.png` : `guest/${crypto.randomUUID()}.png`;
                           const { error } = await supabase.storage.from('screenshots').upload(fileName, blob, {
                             contentType: 'image/png',
                             cacheControl: '31536000',
@@ -4614,7 +10106,7 @@ labelFormatter={(l) => new Date(l).toLocaleDateString('en-US', { year: 'numeric'
 
       {/* ── Undo Toast ────────────────────────────────────────────────────────────── */}
       {deletedTx && (
-        <div className="fixed bottom-8 left-1/2 -translate-x-1/2 z-50 animate-in fade-in slide-in-from-bottom-4 duration-300">
+        <div role="status" aria-live="polite" className="fixed bottom-8 left-1/2 -translate-x-1/2 z-50 animate-in fade-in slide-in-from-bottom-4 duration-300 max-w-[calc(100%-2rem)]">
           <div className="bg-slate-900 dark:bg-slate-800 text-white rounded-2xl shadow-2xl px-4 py-3 flex items-center gap-3 border border-slate-700">
             <CheckCircle2 className="w-4 h-4 text-emerald-400 flex-shrink-0" />
             <span className="text-sm font-bold">Transaction deleted</span>
@@ -4628,6 +10120,362 @@ labelFormatter={(l) => new Date(l).toLocaleDateString('en-US', { year: 'numeric'
         </div>
       )}
 
+
+
+      {/* ── E2E notices & overlays ─────────────────────────────────────── */}
+      {offline && (
+        <div className="fixed top-2 left-1/2 -translate-x-1/2 z-40 px-3 py-1 rounded-full bg-amber-100 dark:bg-amber-900/60 text-amber-800 dark:text-amber-200 text-[11px] font-bold shadow">
+          Offline — changes are saved locally and will sync when reconnected
+        </div>
+      )}
+      {uiNotice && (
+        <div className="fixed bottom-24 left-1/2 -translate-x-1/2 z-[70] max-w-sm w-[calc(100%-2rem)]">
+          <div className="flex items-center gap-2 px-4 py-2.5 rounded-2xl bg-slate-900 dark:bg-slate-700 text-white text-xs font-bold shadow-2xl">
+            <span className="flex-1">{uiNotice}</span>
+            <button onClick={() => setUiNotice(null)} className="p-0.5 text-slate-300 hover:text-white"><X className="w-4 h-4" /></button>
+          </div>
+        </div>
+      )}
+      {overLimitState && (
+        <div className="fixed top-14 left-1/2 -translate-x-1/2 z-40 max-w-lg w-[calc(100%-2rem)]">
+          <div className="flex flex-wrap items-center gap-2 px-4 py-2.5 rounded-2xl bg-rose-50 dark:bg-rose-950 border border-rose-200 dark:border-rose-800 text-rose-700 dark:text-rose-300 text-xs font-bold shadow-xl">
+            <span className="flex-1 min-w-[160px]">Vault too large to save to the cloud. Your edits stay local; reduce the vault size to sync.</span>
+            <button onClick={() => setOverlayState(overLimitState)} className="px-2.5 py-1 rounded-lg bg-rose-600 text-white text-[11px]">Details</button>
+          </div>
+        </div>
+      )}
+      {authPhase === 'guest' && guestInvalidNotice && (
+        <div className="fixed inset-x-4 top-16 z-[60] mx-auto max-w-lg">
+          <div className="rounded-2xl border border-amber-300 dark:border-amber-700 bg-amber-50 dark:bg-amber-950 p-4 space-y-2 text-xs text-amber-800 dark:text-amber-200 shadow-xl">
+            <div className="flex items-center gap-2">
+              <AlertCircle className="w-4 h-4 flex-shrink-0" />
+              <p className="font-bold flex-1">{guestInvalidNotice.count} loaded row{guestInvalidNotice.count === 1 ? '' : 's'} could not be validated and will be kept unchanged until you edit or delete {guestInvalidNotice.count === 1 ? 'it' : 'them'}.</p>
+              <button onClick={() => setGuestInvalidNotice(null)} className="p-0.5"><X className="w-4 h-4" /></button>
+            </div>
+            <ul className="max-h-28 overflow-auto list-disc pl-5 space-y-0.5">
+              {(guestInvalidNotice.rows || []).slice(0, 20).map((r, i) => (
+                <li key={i}>Row {typeof r.index === 'number' ? r.index + 1 : i + 1}{r.ticker ? ` (${r.ticker})` : ''}: {r.error || 'invalid'}</li>
+              ))}
+            </ul>
+            <button
+              onClick={() => {
+                let raw = '';
+                try { raw = localStorage.getItem('investo-portfolio') || ''; } catch { /* ignore */ }
+                const blob = new Blob([raw], { type: 'application/json;charset=utf-8' });
+                const url = URL.createObjectURL(blob);
+                const a = document.createElement('a');
+                a.href = url; a.download = 'investo-guest-local-copy.json';
+                document.body.appendChild(a); a.click(); a.remove();
+                setTimeout(() => URL.revokeObjectURL(url), 1000);
+              }}
+              className="w-full py-2 rounded-xl bg-amber-600 text-white font-bold text-xs"
+            >Download local copy</button>
+          </div>
+        </div>
+      )}
+
+      {cacheDamagedNotice && !blockingOverlay && (
+        <div className="fixed bottom-24 right-4 z-[60] max-w-xs rounded-2xl border border-amber-300 dark:border-amber-700 bg-amber-50 dark:bg-amber-950 p-3 space-y-2 text-xs text-amber-800 dark:text-amber-200 shadow-xl">
+          <p className="font-bold">The local encrypted backup on this device is damaged. It will not be overwritten or deleted without your confirmation.</p>
+          <button onClick={handleDeleteDamagedCache} className="w-full py-1.5 rounded-lg bg-rose-600 text-white font-bold text-xs">Delete damaged local backup</button>
+        </div>
+      )}
+
+      {/* Leftover plaintext rows dialog */}
+      {leftoverInfo && (
+        <div className="fixed inset-0 z-[80] flex items-start justify-center pt-[12vh] bg-black/50 backdrop-blur-sm overflow-y-auto px-4" role="dialog" aria-modal="true" aria-label="Leftover plaintext rows">
+          <div className="bg-white dark:bg-slate-800 rounded-[2rem] shadow-2xl w-full max-w-md mx-4 p-6 space-y-4 mb-8 max-h-[85vh] overflow-y-auto">
+            {leftoverInfo.kind === 'loading' && (
+              <div className="flex items-center gap-2 text-xs font-bold text-slate-400"><Loader2 className="w-4 h-4 animate-spin" /> Checking leftover plaintext data…</div>
+            )}
+            {leftoverInfo.kind === 'leftover' && (
+              <>
+                <h3 className="text-sm font-black">{leftoverInfo.N} leftover plaintext rows from an earlier migration</h3>
+                <p className="text-xs text-slate-500 dark:text-slate-400">These unencrypted legacy rows are still on the server. Delete them now, or keep them for now and clean up later.</p>
+                <button onClick={handleCleanupLeftover} className="w-full py-2.5 rounded-xl bg-rose-600 text-white text-sm font-bold">Delete leftover plaintext rows</button>
+                <button onClick={() => setLeftoverInfo(null)} className="w-full py-2 rounded-xl bg-slate-100 dark:bg-slate-700 text-slate-500 dark:text-slate-300 text-xs font-bold">Keep for now</button>
+              </>
+            )}
+            {(leftoverInfo.kind === 'error' || leftoverInfo.kind === 'stale-error') && (
+              <>
+                <h3 className="text-sm font-black">Cleanup incomplete</h3>
+                <p className="text-xs text-slate-500 dark:text-slate-400">{leftoverInfo.error || leftoverInfo.res?.error || 'Could not cleanup leftover plaintext data.'}</p>
+                <button onClick={() => { const uid = userIdRef.current; if (uid) checkLeftovers(uid); }} className="w-full py-2.5 rounded-xl bg-blue-600 text-white text-sm font-bold">Retry</button>
+                <button onClick={handleCleanupLeftover} className="w-full py-2 rounded-xl bg-slate-100 dark:bg-slate-700 text-slate-500 dark:text-slate-300 text-xs font-bold">Retry delete leftover plaintext rows</button>
+                <button onClick={() => setLeftoverInfo(null)} className="w-full py-2 rounded-xl bg-slate-100 dark:bg-slate-700 text-slate-500 dark:text-slate-300 text-xs font-bold">Keep for now</button>
+              </>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* Credential prompt: cached local copy download / recreate credential */}
+      {renderCredModal()}
+
+      {/* Security settings */}
+      {securityOpen && user && authPhase === 'unlocked' && (
+        <div className="fixed inset-0 z-[75] flex items-start justify-center pt-[8vh] bg-black/50 backdrop-blur-sm overflow-y-auto" onClick={() => setSecurityOpen(false)} role="dialog" aria-modal="true" aria-label="Security settings">
+          <div className="bg-white dark:bg-slate-800 rounded-[2rem] shadow-2xl w-full max-w-lg mx-4 p-6 space-y-4 mb-8" onClick={(e) => e.stopPropagation()}>
+            <div className="flex items-center justify-between">
+              <h3 className="text-xs font-bold uppercase tracking-widest text-blue-600 flex items-center gap-2"><ShieldCheck className="w-4 h-4" /> Security</h3>
+              <button onClick={() => setSecurityOpen(false)} aria-label="Close security settings" className="text-slate-400 hover:text-slate-600 dark:hover:text-slate-300 p-1"><X className="w-5 h-5" /></button>
+            </div>
+            <div className="text-[11px] leading-relaxed text-slate-500 dark:text-slate-400 bg-slate-50 dark:bg-slate-900/50 rounded-xl p-3">
+              Note: this does not rotate the DEK, revoke other unlocked devices, or invalidate previously cached local copies on other devices. There is no DEK rotation and no device revocation. A leaked DEK is not fixed by a passphrase change. Old passphrases may still unlock offline copies already cached on other devices until they reconnect and refresh vault keys. Deleting your Google account and signing up again with the same email creates a new account (a new user id), and the old vault and passphrase cannot be recovered.
+            </div>
+            {!settingsRecoveryDraft ? (
+              <div className="space-y-3">
+                <p className="text-[10px] font-bold uppercase tracking-widest text-slate-400">Current credential</p>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                  <input
+                    type="password"
+                    autoComplete="current-password"
+                    aria-label="Current passphrase"
+                    disabled={settingsBusy}
+                    value={settingsCurrentPass}
+                    onChange={(e) => { setSettingsCurrentPass(e.target.value); setSettingsError(null); }}
+                    placeholder="Current passphrase"
+                    className="w-full bg-slate-100 dark:bg-slate-700 rounded-xl px-3 py-2.5 text-xs outline-none focus:ring-2 focus:ring-blue-500 disabled:opacity-50"
+                  />
+                  <input
+                    autoComplete="off"
+                    autoCapitalize="none"
+                    spellCheck={false}
+                    aria-label="Or current recovery code"
+                    disabled={settingsBusy}
+                    value={settingsCurrentRecovery}
+                    onChange={(e) => { setSettingsCurrentRecovery(e.target.value); setSettingsError(null); }}
+                    placeholder="Or current recovery code"
+                    className="w-full bg-slate-100 dark:bg-slate-700 rounded-xl px-3 py-2.5 text-xs font-mono outline-none focus:ring-2 focus:ring-blue-500 disabled:opacity-50"
+                  />
+                </div>
+                <div className="border-t border-slate-100 dark:border-slate-700 pt-3 space-y-2">
+                  <p className="text-[10px] font-bold uppercase tracking-widest text-slate-400">Change passphrase (keeps your recovery code)</p>
+                  <input
+                    type="password"
+                    autoComplete="new-password"
+                    aria-label="New passphrase"
+                    disabled={settingsBusy}
+                    value={settingsNewPass}
+                    onChange={(e) => { setSettingsNewPass(e.target.value); setSettingsError(null); }}
+                    placeholder="New passphrase (12+ characters)"
+                    className="w-full bg-slate-100 dark:bg-slate-700 rounded-xl px-3 py-2.5 text-xs outline-none focus:ring-2 focus:ring-blue-500 disabled:opacity-50"
+                  />
+                  <input
+                    type="password"
+                    autoComplete="new-password"
+                    aria-label="Confirm new passphrase"
+                    disabled={settingsBusy}
+                    value={settingsNewConfirm}
+                    onChange={(e) => { setSettingsNewConfirm(e.target.value); setSettingsError(null); }}
+                    placeholder="Confirm new passphrase"
+                    className="w-full bg-slate-100 dark:bg-slate-700 rounded-xl px-3 py-2.5 text-xs outline-none focus:ring-2 focus:ring-blue-500 disabled:opacity-50"
+                  />
+                  <p className="text-[11px] text-slate-400">At least 12 characters (up to 1024); leading and trailing spaces count — the passphrase is not trimmed. Your recovery code stays valid.</p>
+                  <button
+                    disabled={settingsBusy}
+                    onClick={handleChangePassphrase}
+                    className="w-full py-2.5 rounded-xl bg-blue-600 text-white text-xs font-bold disabled:opacity-50"
+                  >Change passphrase</button>
+                </div>
+                <div className="border-t border-slate-100 dark:border-slate-700 pt-3 space-y-2">
+                  <p className="text-[10px] font-bold uppercase tracking-widest text-slate-400">Recovery code</p>
+                  <button
+                    disabled={settingsBusy}
+                    onClick={handleGenerateNewRecovery}
+                    className="w-full py-2.5 rounded-xl bg-slate-100 dark:bg-slate-700 text-slate-700 dark:text-slate-200 text-xs font-bold disabled:opacity-50"
+                  >Regenerate recovery code</button>
+                </div>
+              </div>
+            ) : (
+              <div className="space-y-3">
+                <p className="text-xs font-bold text-slate-600 dark:text-slate-300">Save this new recovery code. It is shown only once. The old recovery code will stop working after confirmation.</p>
+                <code aria-label="New recovery code" className="block text-center text-base sm:text-lg leading-relaxed font-black tracking-widest bg-slate-100 dark:bg-slate-700 rounded-xl p-3 select-all break-all">
+                  {settingsRecoveryDraft.match(/.{1,4}/g)?.join(' ')}
+                </code>
+                <input
+                  autoComplete="off"
+                  autoCapitalize="none"
+                  spellCheck={false}
+                  aria-label="Re-enter new recovery code"
+                  autoFocus
+                  disabled={settingsBusy}
+                  value={settingsRecoveryReentry}
+                  onChange={(e) => { setSettingsRecoveryReentry(e.target.value); setSettingsError(null); }}
+                  placeholder="Re-enter new recovery code"
+                  className="w-full bg-slate-100 dark:bg-slate-700 rounded-xl px-3 py-2.5 text-xs font-mono outline-none focus:ring-2 focus:ring-blue-500 disabled:opacity-50"
+                />
+                <button
+                  disabled={settingsBusy}
+                  onClick={handleSaveNewRecovery}
+                  className="w-full py-2.5 rounded-xl bg-blue-600 text-white text-xs font-bold disabled:opacity-50"
+                >Save new recovery code</button>
+                <button
+                  onClick={() => { setSettingsRecoveryDraft(null); setSettingsRecoveryReentry(''); setSettingsError(null); }}
+                  className="w-full py-2 rounded-xl bg-slate-100 dark:bg-slate-700 text-slate-500 text-xs font-bold"
+                >Cancel</button>
+              </div>
+            )}
+            {settingsError && <p role="alert" className="text-xs font-bold text-rose-500">{settingsError}</p>}
+            {settingsMsg && <p role="status" className="text-xs font-bold text-emerald-600">{settingsMsg}</p>}
+            <p className="text-[11px] text-slate-400">The JSON backup is an unencrypted file containing your full vault — store it somewhere private.</p>
+            <div className="flex flex-col sm:flex-row gap-2 border-t border-slate-100 dark:border-slate-700 pt-3">
+              <button
+                onClick={() => { if (vaultRef.current) exportVaultBackup(vaultRef.current); }}
+                disabled={!vaultRef.current}
+                className="flex-1 py-2.5 rounded-xl bg-slate-100 dark:bg-slate-700 text-slate-700 dark:text-slate-200 text-xs font-bold disabled:opacity-40"
+              >Download backup (JSON)</button>
+              <button
+                onClick={() => { setSecurityOpen(false); lockVault(); }}
+                className="flex-1 py-2.5 rounded-xl bg-slate-900 dark:bg-slate-200 text-white dark:text-slate-900 text-xs font-bold"
+              >Lock</button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Blocking sync / auth overlay modals (terminal is a non-blocking persistent banner) */}
+      {blockingOverlay && blockingOverlay.type !== 'over-limit' && blockingOverlay.type !== 'terminal' && (
+        <div className="fixed inset-0 z-[90] flex items-start justify-center pt-[12vh] bg-black/50 backdrop-blur-sm overflow-y-auto px-4" role="dialog" aria-modal="true">
+          <div className="bg-white dark:bg-slate-800 rounded-[2rem] shadow-2xl w-full max-w-md mx-4 p-6 space-y-3 mb-8 max-h-[85vh] overflow-y-auto">
+            {blockingOverlay.type === 'conflict' && (
+              <>
+                <h3 className="text-sm font-black">Sync conflict</h3>
+                <p className="text-xs text-slate-500 dark:text-slate-400">Another device changed the cloud copy. Download a backup before choosing how to resolve this conflict.</p>
+                {blockingOverlay.error && <p className="text-xs font-bold text-rose-500">{blockingOverlay.error}</p>}
+                <button onClick={() => { if (vaultRef.current) exportVaultBackup(vaultRef.current); }} className="w-full py-2.5 rounded-xl bg-slate-100 dark:bg-slate-700 text-slate-700 dark:text-slate-200 text-xs font-bold">Download backup</button>
+                <button onClick={handleOverwriteServer} className="w-full py-2.5 rounded-xl bg-blue-600 text-white text-sm font-bold">Overwrite server with this device's copy</button>
+                <button onClick={handleReloadLatest} className="w-full py-2.5 rounded-xl bg-slate-100 dark:bg-slate-700 text-slate-700 dark:text-slate-200 text-xs font-bold">Reload latest (discard unsaved changes)</button>
+                <button onClick={signOut} disabled={isSigningOut} className="w-full py-2 rounded-xl text-slate-500 text-xs font-bold">Sign out</button>
+              </>
+            )}
+            {blockingOverlay.type === 'missing' && (
+              <>
+                <h3 className="text-sm font-black">{blockingOverlay.noCache ? 'Vault data is missing' : 'Cloud copy is missing. Recreate it from this device?'}</h3>
+                {!blockingOverlay.noCache && (
+                  <>
+                    <p className="text-xs text-slate-500 dark:text-slate-400">The encrypted cloud vault was deleted or is missing. You can recreate it from this device's copy.</p>
+                    {blockingOverlay.error && <p className="text-xs font-bold text-rose-500">{blockingOverlay.error}</p>}
+                    <button onClick={handleMissingRecreate} className="w-full py-2.5 rounded-xl bg-blue-600 text-white text-sm font-bold">Recreate from this device</button>
+                    {vaultRef.current && <button onClick={() => exportVaultBackup(vaultRef.current)} className="w-full py-2.5 rounded-xl bg-slate-100 dark:bg-slate-700 text-slate-700 dark:text-slate-200 text-xs font-bold">Download backup</button>}
+                  </>
+                )}
+                {blockingOverlay.noCache && <p className="text-xs text-slate-500 dark:text-slate-400">No local encrypted cache exists on this device to recreate the cloud vault.</p>}
+                <button onClick={signOut} disabled={isSigningOut} className="w-full py-2 rounded-xl text-slate-500 text-xs font-bold">Sign out</button>
+              </>
+            )}
+            {blockingOverlay.type === 'rollback' && (
+              <>
+                <h3 className="text-sm font-black">Server copy is older than this device's last saved version</h3>
+                <p className="text-xs text-slate-500 dark:text-slate-400">The server copy is at an older version than this device's saved base.</p>
+                {blockingOverlay.error && <p className="text-xs font-bold text-rose-500">{blockingOverlay.error}</p>}
+                <button onClick={() => { if (vaultRef.current) exportVaultBackup(vaultRef.current); }} className="w-full py-2.5 rounded-xl bg-slate-100 dark:bg-slate-700 text-slate-700 dark:text-slate-200 text-xs font-bold">Download backup</button>
+                <button onClick={handleRollbackUseServer} className="w-full py-2.5 rounded-xl bg-slate-100 dark:bg-slate-700 text-slate-700 dark:text-slate-200 text-sm font-bold">Use server (older)</button>
+                <button onClick={handleRollbackRestore} className="w-full py-2.5 rounded-xl bg-blue-600 text-white text-sm font-bold">Restore this device's copy (overwrite server)</button>
+                <button onClick={signOut} disabled={isSigningOut} className="w-full py-2 rounded-xl text-slate-500 text-xs font-bold">Sign out</button>
+              </>
+            )}
+            {blockingOverlay.type === 'rekeyed' && (
+              <>
+                <h3 className="text-sm font-black">This account's vault was reset or re-keyed on another device</h3>
+                <p className="text-xs text-slate-500 dark:text-slate-400">This device's key can no longer decrypt the cloud vault. Download a backup from this device before locking or signing out.</p>
+                {blockingOverlay.error && <p className="text-xs font-bold text-rose-500">{blockingOverlay.error}</p>}
+                {vaultRef.current && <button onClick={() => exportVaultBackup(vaultRef.current)} className="w-full py-2.5 rounded-xl bg-slate-100 dark:bg-slate-700 text-slate-700 dark:text-slate-200 text-xs font-bold">Download backup</button>}
+                <button onClick={handleReloadLatest} className="w-full py-2.5 rounded-xl bg-blue-600 text-white text-sm font-bold">Reload latest</button>
+                <button onClick={() => { setOverlayState(null); lockVault(); }} className="w-full py-2.5 rounded-xl bg-slate-100 dark:bg-slate-700 text-slate-700 dark:text-slate-200 text-xs font-bold">Lock</button>
+                <button onClick={signOut} disabled={isSigningOut} className="w-full py-2 rounded-xl text-slate-500 text-xs font-bold">Sign out</button>
+              </>
+            )}
+            {blockingOverlay.type === 'missing-keys' && (
+              <>
+                <h3 className="text-sm font-black">Vault unavailable</h3>
+                <p className="text-xs text-slate-500 dark:text-slate-400">This vault is missing its key row. Reset the vault to start over.</p>
+                {cacheStatusRef.current === 'ok' && <button onClick={() => setCredModal({ mode: 'download', credType: 'passphrase', cred: '', error: null })} className="w-full py-2.5 rounded-xl bg-slate-100 dark:bg-slate-700 text-slate-700 dark:text-slate-200 text-xs font-bold">Download local copy</button>}
+                {cacheStatusRef.current === 'damaged' && <button onClick={handleDeleteDamagedCache} className="w-full py-2 rounded-xl bg-rose-50 dark:bg-rose-900/20 text-rose-600 text-xs font-bold">Delete damaged local backup</button>}
+                {bootState?.hasLegacyPortfolios && <button onClick={handleRollbackToMigration} className="w-full py-2.5 rounded-xl bg-slate-100 dark:bg-slate-700 text-slate-700 dark:text-slate-200 text-xs font-bold">Roll back encryption setup and migrate legacy data</button>}
+                <button onClick={handleResetVault} className="w-full py-2.5 rounded-xl bg-rose-600 text-white text-sm font-bold">Reset vault</button>
+                <button onClick={signOut} disabled={isSigningOut} className="w-full py-2 rounded-xl text-slate-500 text-xs font-bold">Sign out</button>
+              </>
+            )}
+            {blockingOverlay.type === 'cache-mismatch' && (
+              <>
+                <h3 className="text-sm font-black">Local copy could not be verified</h3>
+                <p className="text-xs text-slate-500 dark:text-slate-400">{blockingOverlay.stage === 'multi-tab' ? 'Another tab changed the local copy and it could not be decrypted or validated here. Download it with its credentials or reload the latest server copy.' : 'The cached local copy on this device does not match the current vault. You can download it with its credentials or discard it and load the server copy.'}</p>
+                {blockingOverlay.error && <p className="text-xs font-bold text-rose-500">{blockingOverlay.error}</p>}
+                <button onClick={() => setCredModal({ mode: 'download', credType: 'passphrase', cred: '', error: null, stage: blockingOverlay.stage === 'multi-tab' ? undefined : 'cache-mismatch', downloaded: false })} className="w-full py-2.5 rounded-xl bg-slate-100 dark:bg-slate-700 text-slate-700 dark:text-slate-200 text-xs font-bold">Download local copy</button>
+                {blockingOverlay.stage !== 'multi-tab' && (
+                  <button onClick={handleCacheDiscardContinue} className="w-full py-2.5 rounded-xl bg-rose-50 dark:bg-rose-900/20 text-rose-600 text-sm font-bold border border-rose-200 dark:border-rose-800">Discard local copy and continue with server copy</button>
+                )}
+                <button onClick={handleReloadLatest} className="w-full py-2.5 rounded-xl bg-slate-100 dark:bg-slate-700 text-slate-700 dark:text-slate-200 text-xs font-bold">Reload latest</button>
+                <button onClick={signOut} disabled={isSigningOut} className="w-full py-2 rounded-xl text-slate-500 text-xs font-bold">Sign out</button>
+              </>
+            )}
+            {blockingOverlay.type === 'cache-damaged' && (
+              <>
+                <h3 className="text-sm font-black">Damaged local backup</h3>
+                <p className="text-xs text-slate-500 dark:text-slate-400">The local encrypted backup on this device is damaged. It will not be overwritten or deleted without your confirmation.</p>
+                <button onClick={handleDeleteDamagedCache} className="w-full py-2.5 rounded-xl bg-rose-600 text-white text-sm font-bold">Delete damaged local backup</button>
+                <button onClick={signOut} disabled={isSigningOut} className="w-full py-2 rounded-xl text-slate-500 text-xs font-bold">Sign out</button>
+              </>
+            )}
+            {blockingOverlay.type === 'vault-unavailable' && (
+              <>
+                <h3 className="text-sm font-black">Vault unavailable</h3>
+                <p className="text-xs text-slate-500 dark:text-slate-400">{blockingOverlay.error || blockingOverlay.message || 'Vault key data is missing or unsupported.'}</p>
+                {cacheStatusRef.current === 'ok' && <button onClick={() => setCredModal({ mode: 'download', credType: 'passphrase', cred: '', error: null })} className="w-full py-2.5 rounded-xl bg-slate-100 dark:bg-slate-700 text-slate-700 dark:text-slate-200 text-xs font-bold">Download local copy</button>}
+                {cacheStatusRef.current === 'damaged' && <button onClick={handleDeleteDamagedCache} className="w-full py-2 rounded-xl bg-rose-50 dark:bg-rose-900/20 text-rose-600 text-xs font-bold">Delete damaged local backup</button>}
+                {bootState?.hasLegacyPortfolios && <button onClick={handleRollbackToMigration} className="w-full py-2.5 rounded-xl bg-slate-100 dark:bg-slate-700 text-slate-700 dark:text-slate-200 text-xs font-bold">Roll back encryption setup and migrate legacy data</button>}
+                <button onClick={handleResetVault} className="w-full py-2.5 rounded-xl bg-rose-600 text-white text-sm font-bold">Reset vault</button>
+                <button onClick={signOut} disabled={isSigningOut} className="w-full py-2 rounded-xl text-slate-500 text-xs font-bold">Sign out</button>
+              </>
+            )}
+            {blockingOverlay.type === 'format-corrupted' && (
+              <>
+                <h3 className="text-sm font-black">Vault format not supported / corrupted</h3>
+                <p className="text-xs text-slate-500 dark:text-slate-400">{blockingOverlay.message || blockingOverlay.error || 'The stored vault could not be validated.'}</p>
+                {blockingOverlay.reloadable && <button onClick={handleReloadLatest} className="w-full py-2.5 rounded-xl bg-blue-600 text-white text-sm font-bold">Reload latest</button>}
+                {vaultRef.current && <button onClick={() => exportVaultBackup(vaultRef.current)} className="w-full py-2.5 rounded-xl bg-slate-100 dark:bg-slate-700 text-slate-700 dark:text-slate-200 text-xs font-bold">Download backup</button>}
+                {bootState?.hasLegacyPortfolios && <button onClick={handleRollbackToMigration} className="w-full py-2.5 rounded-xl bg-slate-100 dark:bg-slate-700 text-slate-700 dark:text-slate-200 text-xs font-bold">Roll back encryption setup and migrate legacy data</button>}
+                <button onClick={handleResetVault} className="w-full py-2.5 rounded-xl bg-rose-600 text-white text-sm font-bold">Reset vault</button>
+                <button onClick={signOut} disabled={isSigningOut} className="w-full py-2 rounded-xl text-slate-500 text-xs font-bold">Sign out</button>
+              </>
+            )}
+            {blockingOverlay.type === 'unreachable' && (
+              <>
+                <h3 className="text-sm font-black">Could not reach sync service</h3>
+                <p className="text-xs text-slate-500 dark:text-slate-400">Check your connection and try again.</p>
+                <button onClick={handleTerminalRetry} className="w-full py-2.5 rounded-xl bg-blue-600 text-white text-sm font-bold">Retry</button>
+                <button onClick={signOut} disabled={isSigningOut} className="w-full py-2 rounded-xl text-slate-500 text-xs font-bold">Sign out</button>
+              </>
+            )}
+            {blockingOverlay.type === 'error' && (
+              <>
+                <h3 className="text-sm font-black">Sync error</h3>
+                <p className="text-xs text-slate-500 dark:text-slate-400">{blockingOverlay.error || blockingOverlay.message || 'Something went wrong while saving.'}</p>
+                <button onClick={handleTerminalRetry} className="w-full py-2.5 rounded-xl bg-blue-600 text-white text-sm font-bold">Retry</button>
+                <button onClick={signOut} disabled={isSigningOut} className="w-full py-2 rounded-xl text-slate-500 text-xs font-bold">Sign out</button>
+              </>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* Over-limit modal */}
+      {blockingOverlay && blockingOverlay.type === 'over-limit' && (
+        <div className="fixed inset-0 z-[90] flex items-start justify-center pt-[12vh] bg-black/50 backdrop-blur-sm overflow-y-auto px-4" role="dialog" aria-modal="true">
+          <div className="bg-white dark:bg-slate-800 rounded-[2rem] shadow-2xl w-full max-w-md mx-4 p-6 space-y-3 mb-8 max-h-[85vh] overflow-y-auto">
+            <h3 className="text-sm font-black">Vault too large</h3>
+            <p className="text-xs text-slate-500 dark:text-slate-400">
+              {blockingOverlay.stage === 'plaintext'
+                ? 'This vault is too large to encrypt (over 5,000,000 bytes of plaintext). Your edits remain local. Download a backup and reduce the vault size to save.'
+                : 'The encrypted vault is too large to save to the cloud (over 400,000 characters). Your edits remain local. Reduce the vault size to save.'}
+            </p>
+            <button onClick={() => { if (vaultRef.current) exportVaultBackup(vaultRef.current); }} className="w-full py-2.5 rounded-xl bg-slate-100 dark:bg-slate-700 text-slate-700 dark:text-slate-200 text-xs font-bold">Download backup</button>
+            <button onClick={handleOverLimitClose} className="w-full py-2.5 rounded-xl bg-blue-600 text-white text-sm font-bold">Open local vault to reduce size</button>
+            <button onClick={signOut} disabled={isSigningOut} className="w-full py-2 rounded-xl text-slate-500 text-xs font-bold">Sign out</button>
+          </div>
+        </div>
+      )}
 
       <style>{`.custom-scrollbar::-webkit-scrollbar { width: 4px; } .custom-scrollbar::-webkit-scrollbar-track { background: transparent; } .custom-scrollbar::-webkit-scrollbar-thumb { background: #e2e8f0; border-radius: 10px; }`}</style>
       <Analytics />

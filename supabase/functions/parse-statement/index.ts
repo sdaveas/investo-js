@@ -2,6 +2,7 @@
 // Extracts transactions from bank statements / brokerage exports / screenshots
 import "@supabase/functions-js/edge-runtime.d.ts"
 import { extractText } from 'npm:unpdf'
+import { corsHeaders as getCorsHeaders, isAllowedOrigin, requireUser } from "../_shared/auth.ts"
 
 const OPENAI_API_KEY = Deno.env.get('OPENAI_API_KEY')
 
@@ -23,10 +24,6 @@ interface ParsedRow {
   currency?: string
 }
 
-const corsHeaders = {
-  'Access-Control-Allow-Origin': '*',
-  'Access-Control-Allow-Headers': 'authorization, x-client-info, apikey, content-type',
-}
 
 const SYSTEM_PROMPT = `You are a financial transaction extractor. Your job is to read bank statements, brokerage reports, or investment screenshots and extract every transaction into a structured JSON array.
 
@@ -59,8 +56,16 @@ Respond with ONLY valid JSON in this exact format:
 }`
 
 Deno.serve(async (req) => {
+  const corsHeaders = getCorsHeaders(req)
   if (req.method === 'OPTIONS') {
     return new Response('ok', { headers: corsHeaders })
+  }
+  if (!isAllowedOrigin(req, true)) {
+    return new Response(JSON.stringify({ error: 'Forbidden origin' }), { status: 403, headers: { ...corsHeaders, 'Content-Type': 'application/json' } })
+  }
+  const user = await requireUser(req)
+  if (!user) {
+    return new Response(JSON.stringify({ error: 'Unauthorized' }), { status: 401, headers: { ...corsHeaders, 'Content-Type': 'application/json' } })
   }
 
   try {

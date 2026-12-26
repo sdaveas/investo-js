@@ -389,7 +389,7 @@ s3_secret_key = "env(S3_SECRET_KEY)"
 
 [functions.parse-transaction]
 enabled = true
-verify_jwt = false
+verify_jwt = true
 import_map = "./functions/parse-transaction/deno.json"
 # Uncomment to specify a custom file path to the entrypoint.
 # Supported file extensions are: .ts, .js, .mjs, .jsx, .tsx
@@ -400,10 +400,10 @@ entrypoint = "./functions/parse-transaction/index.ts"
 
 [functions.generate-insights]
 enabled = true
-verify_jwt = false
+verify_jwt = true
 
 [functions.parse-statement]
 enabled = true
-verify_jwt = false
+verify_jwt = true
 import_map = "./functions/parse-statement/deno.json"
 entrypoint = "./functions/parse-statement/index.ts"

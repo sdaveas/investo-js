@@ -12,6 +12,27 @@ Authorization: Bearer inv_<your_api_key>
 
 > **Note:** The base URL may redirect. Use `--location-trusted` with curl (or equivalent) to preserve the auth header across redirects.
 
+### End-to-end encrypted accounts
+
+API keys are unavailable for end-to-end encrypted (E2E) accounts. Migrating an account deletes its existing `api_keys` rows, so an old key gets `401` `{ "error": "Invalid API key" }`. If a key row still exists for a user who has a `vault_keys` row, authentication fails with `403`:
+
+```json
+{
+  "error": "API keys are unavailable for end-to-end encrypted accounts"
+}
+```
+
+Other authentication failures:
+
+| Status | Body | Meaning |
+|--------|------|---------|
+| `401` | `{ "error": "Invalid API key" }` | Missing, deleted, or unknown API key. |
+| `403` | `{ "error": "API keys are unavailable for end-to-end encrypted accounts" }` | Key row exists for an E2E account. |
+| `500` | `{ "error": "API key lookup unavailable" }` | `api_keys` lookup failed (not an absent row); never reported as `401`. |
+| `500` | `{ "error": "Vault privacy check unavailable" }` | `vault_keys` privacy check failed (fail closed). |
+
+No `403` or `500` path updates the key's `last_used_at`; only successful authentication does.
+
 ---
 
 ## Portfolios
@@ -271,7 +292,8 @@ All error responses return JSON with an `error` field:
 | Status | Meaning |
 |--------|---------|
 | `400` | Bad request (missing/invalid fields). |
-| `401` | Missing or invalid API key. |
+| `401` | Missing, deleted, or invalid API key. |
+| `403` | API keys are unavailable for end-to-end encrypted accounts. |
 | `404` | Resource not found. |
 | `405` | Method not allowed. |
-| `500` | Internal server error. |
+| `500` | Internal server error, or `api_keys`/`vault_keys` lookup unavailable. |
