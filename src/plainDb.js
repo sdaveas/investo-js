@@ -1,9 +1,10 @@
 /**
  * Plaintext data layer for regular accounts.
  * Regular accounts use the normalized portfolios/assets/transactions tables
- * and may create API keys. Secret accounts never call this module.
+ * and may create API keys. Secret accounts use plainDb only during an
+ * explicit migration to a regular account.
  */
-import { validateVault } from './crypto.js';
+import { validateVault, validateVaultKeysRow } from './crypto.js';
 
 const NETWORK_TIMEOUT_MS = 15_000;
 const REGULAR_MODE_FIELD = '_accountMode';
@@ -281,6 +282,43 @@ export async function syncRegularVault(supabase, userId, vault) {
   if (!delT.ok) return delT;
 
   return { ok: true };
+}
+
+/* -------------------------------------------------------------------------- */
+/* Secret -> regular migration helpers                                       */
+/* -------------------------------------------------------------------------- */
+
+export function vaultKeysInsertRowFromSession(userId, keys) {
+  const checked = validateVaultKeysRow(keys, userId);
+  if (!checked.ok) return null;
+  const k = checked.keys;
+  return {
+    user_id: k.user_id,
+    kdf: k.kdf,
+    key_version: k.key_version,
+    iterations: k.iterations,
+    salt: k.salt,
+    wrapped_dek: k.wrapped_dek,
+    wrapped_nonce: k.wrapped_nonce,
+    recovery_salt: k.recovery_salt,
+    recovery_wrapped_dek: k.recovery_wrapped_dek,
+    recovery_nonce: k.recovery_nonce,
+    wrap_seq: k.wrap_seq,
+  };
+}
+
+export async function deleteVaultKeysRow(supabase, userId) {
+  return run(supabase.from('vault_keys').delete().eq('user_id', userId));
+}
+
+export async function deleteVaultRow(supabase, userId) {
+  return run(supabase.from('vaults').delete().eq('user_id', userId));
+}
+
+export async function restoreVaultKeysRow(supabase, userId, keys) {
+  const row = vaultKeysInsertRowFromSession(userId, keys);
+  if (!row) return { ok: false, error: 'Vault key material is invalid' };
+  return run(supabase.from('vault_keys').insert(row));
 }
 
 /* -------------------------------------------------------------------------- */

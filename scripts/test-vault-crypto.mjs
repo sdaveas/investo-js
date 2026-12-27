@@ -29,6 +29,7 @@ import {
   buildPlainSyncPlan,
   isRegularModeMarked,
   regularViewStatesWithMarker,
+  vaultKeysInsertRowFromSession,
 } from '../src/plainDb.js';
 import {
   NETWORK_TIMEOUT_MS,
@@ -2365,6 +2366,14 @@ function testPlainDbHelpers() {
   assert.deepEqual(clean.upsertTransactions, []);
   assert.deepEqual(clean.deleteAssetIds, []);
   assert.deepEqual(clean.deleteTransactionIds, []);
+
+  const insertRow = vaultKeysInsertRowFromSession(USER_ID, makeKeysRow());
+  assert.equal(insertRow.user_id, USER_ID);
+  assert.equal(insertRow.wrap_seq, 4);
+  assert.equal(insertRow.wrapped_dek, makeKeysRow().wrapped_dek);
+  assert.equal('created_at' in insertRow, false);
+  assert.equal(vaultKeysInsertRowFromSession(USER_ID, { ...makeKeysRow(), salt: 'bad' }), null);
+  assert.equal(vaultKeysInsertRowFromSession(OTHER_USER_ID, makeKeysRow()), null);
 }
 
 async function main() {

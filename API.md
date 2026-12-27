@@ -14,7 +14,7 @@ Authorization: Bearer inv_<your_api_key>
 
 ### Account types
 
-API keys work with **regular accounts**, which sync plaintext portfolio rows to Supabase and can create keys in the app's Security panel. They are unavailable for **secret (end-to-end encrypted)** accounts, which store only an encrypted vault.
+API keys work with **regular accounts**, which sync plaintext portfolio rows to Supabase and can create keys in the app's Security panel. They are unavailable for **secret (end-to-end encrypted)** accounts, which store only an encrypted vault. If a secret account migrates back to a regular account, API keys become available again, but new keys must be created in the app (deleted keys are not restored).
 
 ### End-to-end encrypted (secret) accounts
 

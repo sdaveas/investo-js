@@ -38,6 +38,7 @@ import {
 } from './vaultDb';
 import {
   ensureDefaultRegularPortfolio, setRegularModeMarker, syncRegularVault,
+  deleteVaultKeysRow, deleteVaultRow, restoreVaultKeysRow,
   createApiKey, listApiKeys, deleteApiKey,
 } from './plainDb';
 import { Analytics } from '@vercel/analytics/react';
@@ -1974,6 +1975,7 @@ const App = () => {
     }
     let seed = null;
     if (seedViewStates && !hasStoredUiPrefs(uid)) seed = migrationUiPrefs(seedViewStates, mapped.vault);
+    clearVaultCache(uid);
     finishRegularUnlocked({ uid, vault: mapped.vault, profile, seedUiPrefs: seed });
     return true;
   }, [changePhase, finishRegularUnlocked]);
@@ -6917,6 +6919,101 @@ const App = () => {
     changePhase('migration');
   }, [changePhase, resetSensitiveState, settingsBusy]);
 
+  const handleStartRegularMigration = useCallback(async () => {
+    if (settingsBusy || accountModeRef.current !== 'secret') return;
+    const uid = userIdRef.current || userRef.current?.id;
+    if (!uid || !supabase || !vaultRef.current || !sessionRef.current.dekKey || !sessionRef.current.keys) return;
+    if (!window.confirm('Migrate to a regular account? Your portfolio will be decrypted and stored on the server without end-to-end encryption. Your passphrase and recovery code will stop protecting it, and API keys will become available.')) return;
+    setSettingsBusy(true);
+    setSettingsError(null);
+    setSettingsMsg(null);
+    try {
+      // Wait for any in-flight save to settle before touching vault rows.
+      if (inFlightRef.current || syncingRef.current) {
+        const deadline = Date.now() + 10000;
+        while ((inFlightRef.current || syncingRef.current) && Date.now() < deadline) {
+          await new Promise((resolve) => setTimeout(resolve, 50));
+        }
+        if (inFlightRef.current || syncingRef.current) {
+          setSettingsError('A save is still in progress. Try again.');
+          return;
+        }
+      }
+      if (dirtyRef.current || unsentRef.current) {
+        lastAttemptRef.current = 0;
+        try {
+          await raceWithTimeout(Promise.resolve(runSaveAttemptRef.current?.()), 10000);
+        } catch { /* checked via flags */ }
+        if (dirtyRef.current || unsentRef.current) {
+          setSettingsError('Unsaved changes could not be saved. Check your connection and retry.');
+          return;
+        }
+      }
+      const vaultCheck = validateVault(vaultRef.current);
+      const keysRow = sessionRef.current.keys;
+      if (!vaultCheck.ok) {
+        setSettingsError(vaultCheck.error || 'Could not read vault');
+        return;
+      }
+      const vaultDoc = vaultCheck.vault;
+      const prefsNow = uiPrefsRef.current || {};
+      const viewStatesNow = currentViewStates();
+      const markerStates = {
+        ...(prefsNow.viewStates && typeof prefsNow.viewStates === 'object' ? prefsNow.viewStates : {}),
+        ...viewStatesNow,
+        activePortfolioId: prefsNow.activePortfolioId ?? activePidRef.current ?? null,
+        checkedPortfolioIds: Array.isArray(prefsNow.checkedPortfolioIds)
+          ? prefsNow.checkedPortfolioIds
+          : [...checkedIdsRef.current],
+      };
+      const seedPrefs = {
+        viewStates: { ...viewStatesNow },
+        activePortfolioId: markerStates.activePortfolioId,
+        checkedPortfolioIds: markerStates.checkedPortfolioIds,
+      };
+      clearSyncTimers();
+      syncingRef.current = true;
+      const delKeys = await deleteVaultKeysRow(supabase, uid);
+      if (!delKeys.ok) {
+        setSettingsError(delKeys.offline ? 'Could not reach sync service. Check your connection and retry.' : (delKeys.error || 'Could not start migration'));
+        return;
+      }
+      const synced = await syncRegularVault(supabase, uid, vaultDoc);
+      let failed = synced.ok ? null : synced;
+      if (!failed) {
+        const marker = await setRegularModeMarker(supabase, uid, markerStates);
+        if (!marker.ok) failed = marker;
+      }
+      if (!failed) {
+        const delVault = await deleteVaultRow(supabase, uid);
+        if (!delVault.ok) failed = delVault;
+      }
+      if (failed) {
+        const cleanup = await cleanupAfterMigration(supabase, uid);
+        const restored = await restoreVaultKeysRow(supabase, uid, keysRow);
+        if (restored.ok && cleanup.ok) {
+          setSettingsError(failed.offline ? 'Could not reach sync service. Vault restored; check your connection and retry.' : `${failed.error || 'Migration failed'}. Vault restored.`);
+        } else {
+          setSettingsError('Migration failed and the vault could not be fully restored. Retry, or download the local encrypted copy before signing out.');
+        }
+        return;
+      }
+      clearVaultCache(uid);
+      setCacheStatusAndRef('absent', null);
+      setCacheDamagedNotice(false);
+      finishRegularUnlocked({
+        uid,
+        vault: vaultDoc,
+        profile: normalizeProfilePrefs(clientProfileRef.current || profilePrefsRef.current),
+        seedUiPrefs: seedPrefs,
+      });
+      setSecurityOpen(false);
+    } finally {
+      syncingRef.current = false;
+      setSettingsBusy(false);
+    }
+  }, [clearSyncTimers, currentViewStates, finishRegularUnlocked, settingsBusy]);
+
   const handleChangePassphrase = useCallback(async () => {
     if (settingsBusy) return;
     const uid = userIdRef.current;
@@ -10783,6 +10880,14 @@ labelFormatter={(l) => new Date(l).toLocaleDateString('en-US', { year: 'numeric'
                 onClick={() => { setSecurityOpen(false); lockVault(); }}
                 className="flex-1 py-2.5 rounded-xl bg-slate-900 dark:bg-slate-200 text-white dark:text-slate-900 text-xs font-bold"
               >Lock</button>
+            </div>
+            <div className="border-t border-slate-100 dark:border-slate-700 pt-3 space-y-2">
+              <p className="text-[11px] text-slate-400">Migrating to a regular account decrypts your portfolio on this device and stores it on the server without end-to-end encryption. Your passphrase and recovery code will stop protecting it.</p>
+              <button
+                onClick={handleStartRegularMigration}
+                disabled={settingsBusy}
+                className="w-full py-2.5 rounded-xl bg-amber-50 dark:bg-amber-900/20 text-amber-700 dark:text-amber-400 text-xs font-bold disabled:opacity-50"
+              >Migrate to regular account</button>
             </div>
             </>
             )}
