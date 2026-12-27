@@ -26,6 +26,12 @@ import {
   coerceLegacyDate
 } from '../src/crypto.js';
 import {
+  buildPlainSyncPlan,
+  isRegularModeMarked,
+  regularViewStatesWithMarker,
+  vaultKeysInsertRowFromSession,
+} from '../src/plainDb.js';
+import {
   NETWORK_TIMEOUT_MS,
   withTimeout,
   normalizeProfilePrefs,
@@ -2292,6 +2298,84 @@ async function testUpdateVaultKeysAndProfile() {
   }
 }
 
+
+function testPlainDbHelpers() {
+  assert.equal(isRegularModeMarked({}), false);
+  assert.equal(isRegularModeMarked({ _accountMode: 'regular' }), true);
+  const marked = regularViewStatesWithMarker({ overviewOpen: false, checkedPortfolioIds: ['p1'] });
+  assert.equal(marked._accountMode, 'regular');
+  assert.equal(marked.overviewOpen, false);
+  assert.deepEqual(marked.checkedPortfolioIds, ['p1']);
+
+  const pid = '11111111-1111-4111-8111-111111111111';
+  const pid2 = '22222222-2222-4222-8222-222222222222';
+  const tx1 = '33333333-3333-4333-8333-333333333333';
+  const tx2 = '44444444-4444-4444-8444-444444444444';
+  const tx3 = '55555555-5555-4555-8555-555555555555';
+  const vault = {
+    schema: 1,
+    portfolios: [{
+      id: pid,
+      name: 'Main',
+      createdAt: '2024-01-01T00:00:00.000Z',
+      updatedAt: '2024-02-01T00:00:00.000Z',
+      assets: [
+        { ticker: 'AAA', name: 'AAA Corp', color: '#111111', hidden: false },
+        { ticker: 'NEW', name: 'New Corp', color: '#666666', hidden: false },
+      ],
+      transactions: [
+        { id: tx1, ticker: 'AAA', type: 'buy', date: '2024-01-02', shares: 2, priceAtEntry: 10, amount: null, currency: null },
+        { id: tx2, ticker: 'NEW', type: 'deposit', date: '2024-01-03', amount: 100, currency: 'EUR', shares: null, priceAtEntry: null },
+      ],
+    }],
+  };
+  const plan = buildPlainSyncPlan({
+    existingPortfolioIds: [pid, pid2],
+    existingAssets: [
+      { id: 'a1', portfolio_id: pid, ticker: 'AAA', name: 'AAA Corp', color: '#111111', hidden: false },
+      { id: 'a2', portfolio_id: pid, ticker: 'OLD', name: 'Old Corp', color: '#222222', hidden: false },
+    ],
+    existingTransactions: [
+      { id: tx1, portfolio_id: pid, ticker: 'AAA', type: 'buy', date: '2024-01-02', shares: 2, price_at_entry: 10, amount: null, currency: null },
+      { id: tx3, portfolio_id: pid, ticker: 'OLD', type: 'buy', date: '2024-01-02', shares: 1, price_at_entry: 5, amount: null, currency: null },
+    ],
+    vault,
+  });
+  assert.deepEqual(plan.deletePortfolioIds, [pid2]);
+  assert.equal(plan.upsertPortfolios.length, 1);
+  assert.equal(plan.upsertPortfolios[0].id, pid);
+  assert.deepEqual(plan.deleteAssetIds, ['a2']);
+  assert.deepEqual(plan.upsertAssets.map((a) => a.ticker), ['NEW']);
+  assert.deepEqual(plan.deleteTransactionIds, [tx3]);
+  assert.deepEqual(plan.upsertTransactions.map((t) => t.id), [tx2]);
+
+  const clean = buildPlainSyncPlan({
+    existingPortfolioIds: [pid],
+    existingAssets: [
+      { id: 'a1', portfolio_id: pid, ticker: 'AAA', name: 'AAA Corp', color: '#111111', hidden: false },
+      { id: 'a2', portfolio_id: pid, ticker: 'NEW', name: 'New Corp', color: '#666666', hidden: false },
+    ],
+    existingTransactions: [
+      { id: tx1, portfolio_id: pid, ticker: 'AAA', type: 'buy', date: '2024-01-02', shares: 2, price_at_entry: 10, amount: null, currency: null },
+      { id: tx2, portfolio_id: pid, ticker: 'NEW', type: 'deposit', date: '2024-01-03', shares: null, price_at_entry: null, amount: 100, currency: 'EUR' },
+    ],
+    vault,
+  });
+  assert.deepEqual(clean.deletePortfolioIds, []);
+  assert.deepEqual(clean.upsertAssets, []);
+  assert.deepEqual(clean.upsertTransactions, []);
+  assert.deepEqual(clean.deleteAssetIds, []);
+  assert.deepEqual(clean.deleteTransactionIds, []);
+
+  const insertRow = vaultKeysInsertRowFromSession(USER_ID, makeKeysRow());
+  assert.equal(insertRow.user_id, USER_ID);
+  assert.equal(insertRow.wrap_seq, 4);
+  assert.equal(insertRow.wrapped_dek, makeKeysRow().wrapped_dek);
+  assert.equal('created_at' in insertRow, false);
+  assert.equal(vaultKeysInsertRowFromSession(USER_ID, { ...makeKeysRow(), salt: 'bad' }), null);
+  assert.equal(vaultKeysInsertRowFromSession(OTHER_USER_ID, makeKeysRow()), null);
+}
+
 async function main() {
   await testBase64();
   console.log('ok - base64');
@@ -2323,6 +2407,8 @@ async function main() {
   console.log('ok - vaultDb sha256Hex and withTimeout');
   await testUpdateVaultKeysAndProfile();
   console.log('ok - vaultDb updateVaultKeys and updateProfile');
+  testPlainDbHelpers();
+  console.log('ok - plainDb sync plan and marker');
   console.log('test-vault-crypto PASS');
 }
 
